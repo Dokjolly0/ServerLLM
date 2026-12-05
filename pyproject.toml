@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "llmctl"
+version = "0.1.0"
+description = "High-performance CLI to manage llama.cpp on RTX 4090 with dynamic VRAM planning and Tailscale exposure"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+]
+
+[project.scripts]
+llmctl = "llmctl.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/llmctl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
