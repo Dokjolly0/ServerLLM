@@ -1,0 +1,1153 @@
+"""llmctl — Interactive CLI for llama.cpp on RTX 4090 with Tailscale exposure."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich import box
+from rich.console import Console
+from rich.panel import Panel
+from rich.prompt import IntPrompt, Prompt
+from rich.syntax import Syntax
+from rich.table import Table
+
+from llmctl import __version__
+from llmctl.config import (
+    CONFIG_FILE,
+    LOG_FILE,
+    PRESETS_FILE,
+    AppConfig,
+    RuntimeState,
+    load_config,
+    load_state,
+    save_config,
+    save_state,
+)
+from llmctl.gguf import ModelInfo, discover_models, resolve_model
+from llmctl.gpu import GpuInfo, RuntimePlan, plan_model_runtime, query_gpu
+from llmctl.monitor import run_watch_dashboard
+from llmctl.presets import (
+    build_router_cmd,
+    build_single_model_cmd,
+    render_presets_ini,
+    write_presets_ini,
+)
+from llmctl.server import (
+    api_health,
+    api_load_model,
+    api_models,
+    api_slots,
+    api_test_chat,
+    api_unload_all,
+    api_unload_model,
+    get_running_state,
+    start_background,
+    start_foreground,
+    stop_server,
+    tail_log,
+)
+from llmctl.service import render_systemd_unit
+from llmctl.tailscale import (
+    TailscaleStatus,
+    disable_tailscale_serve,
+    enable_tailscale_serve,
+    firewalld_hint_for_tailscale,
+    get_lan_ip,
+    get_tailscale_serve_status,
+    get_tailscale_status,
+    resolve_bind_host,
+)
+
+app = typer.Typer(
+    name="llmctl",
+    help="Gestisci llama.cpp su RTX 4090 con pianificazione VRAM dinamica ed esposizione Tailscale.",
+    no_args_is_help=True,
+    rich_markup_mode="rich",
+)
+console = Console()
+
+
+def _fit_badge(fit: str) -> str:
+    if fit == "full_vram":
+        return "[bold green]FULL VRAM[/bold green]"
+    if fit == "tight_vram":
+        return "[bold yellow]TIGHT VRAM[/bold yellow]"
+    return "[bold magenta]HYBRID GPU+CPU[/bold magenta]"
+
+
+def _vram_bar(used_mib: int, total_mib: int, width: int = 24) -> str:
+    if total_mib <= 0:
+        return "[dim]N/A[/dim]"
+    ratio = min(1.0, max(0.0, used_mib / total_mib))
+    filled = int(round(ratio * width))
+    color = "green" if ratio < 0.75 else ("yellow" if ratio < 0.90 else "red")
+    bar = "█" * filled + "░" * (width - filled)
+    return f"[{color}]{bar}[/{color}] {used_mib / 1024:.1f}/{total_mib / 1024:.1f} GiB ({ratio * 100:.0f}%)"
+
+
+def _print_gpu_banner(gpu: GpuInfo | None) -> None:
+    if gpu is None:
+        console.print("[yellow]GPU NVIDIA non rilevata via nvidia-smi.[/yellow]")
+        return
+    pm = "[green]ON[/green]" if gpu.persistence_mode else "[yellow]OFF[/yellow]"
+    console.print(
+        f"[bold cyan]{gpu.name}[/bold cyan]  "
+        f"VRAM: {_vram_bar(gpu.used_mib, gpu.total_mib)}  "
+        f"Libera: [bold]{gpu.free_gib:.1f} GiB[/bold]  "
+        f"Temp: {gpu.temperature_c}°C  "
+        f"Power: {gpu.power_draw_w:.0f}/{gpu.power_limit_w:.0f}W  "
+        f"Persist: {pm}"
+    )
+
+
+def _print_connection_card(state: RuntimeState, ts: TailscaleStatus | None = None) -> None:
+    ts = ts or get_tailscale_status()
+    local_base = f"http://127.0.0.1:{state.port}"
+
+    lines: list[str] = []
+    lines.append(f"[bold]Modalità:[/bold]      {state.mode.upper()}  (PID {state.pid or '-'})")
+    if state.model_id:
+        lines.append(f"[bold]Modello:[/bold]       [cyan]{state.model_id}[/cyan]")
+    lines.append(f"[bold]Esposizione:[/bold]   [bold green]{state.expose}[/bold green]  (bind: {state.host}:{state.port})")
+    lines.append(f"[bold]API Locale:[/bold]    {local_base}/v1")
+    lines.append(f"[bold]Web UI:[/bold]        {local_base}")
+
+    primary_url = local_base
+    if state.expose == "tailscale" and state.tailscale_url:
+        primary_url = state.tailscale_url
+        lines.append(f"[bold]Tailscale HTTPS:[/bold] [bold cyan]{state.tailscale_url}/v1[/bold cyan]")
+        lines.append(f"[bold]Web UI Remota:[/bold]   [cyan]{state.tailscale_url}[/cyan]")
+    elif state.expose == "tailscale-bind" and ts.ipv4:
+        primary_url = f"http://{ts.ipv4}:{state.port}"
+        lines.append(f"[bold]Tailscale IP:[/bold]  [bold cyan]{primary_url}/v1[/bold cyan]")
+        if ts.dns_name:
+            lines.append(f"[bold]MagicDNS:[/bold]      [cyan]http://{ts.dns_name}:{state.port}/v1[/cyan]")
+    elif state.expose == "lan":
+        lan_ip = get_lan_ip()
+        if lan_ip:
+            primary_url = f"http://{lan_ip}:{state.port}"
+            lines.append(f"[bold]LAN URL:[/bold]       [bold cyan]{primary_url}/v1[/bold cyan]")
+        if ts.running and ts.ipv4:
+            lines.append(f"[bold]Tailscale IP:[/bold]  [cyan]http://{ts.ipv4}:{state.port}/v1[/cyan]")
+
+    if state.api_key:
+        lines.append(f"[bold]API Key:[/bold]       [yellow]{state.api_key}[/yellow]")
+
+    auth_hdr = f'-H "Authorization: Bearer {state.api_key}" ' if state.api_key else ""
+    lines.append("")
+    lines.append("[dim]Test rapido da client remoto:[/dim]")
+    lines.append(f"  curl {auth_hdr}{primary_url}/v1/models")
+
+    console.print(
+        Panel(
+            "\n".join(lines),
+            title="[bold green]Server LLM Attivo[/bold green]",
+            border_style="green",
+            expand=False,
+        )
+    )
+
+    if state.expose == "tailscale-bind":
+        console.print(
+            "[dim]Se i client Tailscale non raggiungono la porta, assicurati che firewalld consenta tailscale0:[/dim]"
+        )
+        for cmd in firewalld_hint_for_tailscale(state.port):
+            console.print(f"  [dim]{cmd}[/dim]")
+
+
+def _ensure_binary(path: Path, name: str) -> None:
+    if not path.is_file():
+        console.print(f"[bold red]Errore:[/bold red] {name} non trovato in [cyan]{path}[/cyan].")
+        console.print("Esegui `llmctl update` o verifica `llama_cpp_dir` con `llmctl config --show`.")
+        raise typer.Exit(code=1)
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        console.print(f"llmctl [bold]{__version__}[/bold]")
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    version: Optional[bool] = typer.Option(
+        None, "--version", "-V", callback=_version_callback, is_eager=True, help="Mostra la versione di llmctl."
+    ),
+) -> None:
+    """CLI ad alte prestazioni per gestire llama.cpp su RTX 4090 e Tailscale."""
+
+
+@app.command()
+def models(
+    kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache per stima VRAM (q8_0, q4_0, f16)."),
+    mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Considera MTP speculative decoding."),
+    as_json: bool = typer.Option(False, "--json", help="Output in formato JSON."),
+) -> None:
+    """Scansiona la cartella modelli, ispeziona i GGUF e stima il fit in VRAM."""
+    cfg = load_config()
+    gpu = query_gpu()
+    found = discover_models(cfg.models_path)
+
+    if not found:
+        console.print(f"[yellow]Nessun file .gguf trovato in {cfg.models_path}[/yellow]")
+        raise typer.Exit(code=1)
+
+    kv_type = kv or cfg.kv_cache_type
+    use_mtp = cfg.enable_mtp if mtp is None else mtp
+
+    plans = [
+        plan_model_runtime(
+            m,
+            gpu,
+            kv_type=kv_type,
+            enable_mtp=use_mtp,
+            safety_margin_mib=cfg.vram_safety_margin_mib,
+            cpu_threads=cfg.cpu_threads,
+        )
+        for m in found
+    ]
+
+    if as_json:
+        out = []
+        for p in plans:
+            out.append(
+                {
+                    "model_id": p.model.model_id,
+                    "path": str(p.model.path),
+                    "size_gib": round(p.model.size_gib, 2),
+                    "architecture": p.model.architecture,
+                    "quantization": p.model.quantization,
+                    "layers": p.model.block_count,
+                    "max_ctx": p.model.context_length,
+                    "has_mtp": p.model.has_mtp,
+                    "fit": p.fit,
+                    "recommended_ctx": p.ctx_size,
+                    "ngl": p.ngl,
+                    "use_mtp": p.use_mtp,
+                    "est_vram_gib": round(p.est_total_vram_mib / 1024.0, 2),
+                }
+            )
+        console.print_json(json.dumps(out))
+        return
+
+    _print_gpu_banner(gpu)
+    table = Table(
+        title=f"Modelli in {cfg.models_path}  (KV: {kv_type})",
+        box=box.ROUNDED,
+        show_lines=False,
+    )
+    table.add_column("#", style="dim", justify="right", width=2)
+    table.add_column("Model ID", style="bold cyan", min_width=24, overflow="fold")
+    table.add_column("Peso", justify="right")
+    table.add_column("Arch", justify="center")
+    table.add_column("Quant", justify="center")
+    table.add_column("MTP", justify="center")
+    table.add_column("Fit 4090", justify="center")
+    table.add_column("Ctx", justify="right")
+    table.add_column("VRAM", justify="right")
+
+    for idx, plan in enumerate(plans, start=1):
+        m = plan.model
+        mtp_badge = "[bold green]SÌ[/bold green]" if m.has_mtp else "[dim]-[/dim]"
+        arch_str = f"{m.architecture} ({m.block_count}L)" if m.block_count else m.architecture
+        table.add_row(
+            str(idx),
+            m.model_id,
+            f"{m.size_gib:.1f} GiB",
+            arch_str,
+            m.quantization,
+            mtp_badge,
+            _fit_badge(plan.fit),
+            f"{plan.ctx_size:,}",
+            f"{plan.est_total_vram_mib / 1024:.1f} GiB",
+        )
+
+    console.print(table)
+
+
+@app.command()
+def start(
+    model: Optional[str] = typer.Argument(None, help="Model ID, sottostringa (es. q4, q5, q8) o percorso .gguf."),
+    router: bool = typer.Option(False, "--router", "-r", help="Avvia in Router Mode (tutti i modelli, hot-swap automatico)."),
+    expose: Optional[str] = typer.Option(
+        None,
+        "--expose",
+        "-e",
+        help="Modalità rete: local | tailscale (HTTPS serve) | tailscale-bind (IP 100.x) | lan (0.0.0.0).",
+    ),
+    port: Optional[int] = typer.Option(None, "--port", "-p", help="Porta locale llama-server (default: 8080)."),
+    ts_port: Optional[int] = typer.Option(None, "--ts-port", help="Porta HTTPS di tailscale serve (default: 443)."),
+    ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Override dimensione contesto (es. 49152, 65536)."),
+    kv: Optional[str] = typer.Option(None, "--kv", help="Quantizzazione KV cache (q8_0, q4_0, f16)."),
+    mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Abilita/disabilita speculative decoding MTP."),
+    parallel: Optional[int] = typer.Option(None, "--parallel", "-np", help="Numero di slot paralleli (default: 1)."),
+    idle: Optional[int] = typer.Option(None, "--idle", help="Secondi di inattività prima di scaricare la VRAM (0 = disabilitato)."),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="API key Bearer (vuota = nessuna auth)."),
+    exclude_hybrid: bool = typer.Option(False, "--exclude-hybrid", help="In Router Mode, esclude modelli che non entrano in VRAM."),
+    replace: bool = typer.Option(False, "--replace", help="Se un server è già attivo, lo riavvia."),
+    watch: bool = typer.Option(False, "--watch", "-w", help="Apri subito la dashboard live (tok/s + GPU + log) dopo l'avvio."),
+    fg: bool = typer.Option(False, "--fg", help="Esegui in foreground mostrando i log in diretta."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Mostra il comando e presets.ini senza avviare il server."),
+) -> None:
+    """Avvia llama-server (interattivo, modello singolo o Router Mode) con ottimizzazioni RTX 4090."""
+    cfg = load_config()
+    _ensure_binary(cfg.llama_server_bin, "llama-server")
+
+    running = get_running_state()
+    if running and not dry_run:
+        if not replace:
+            console.print(
+                f"[yellow]Un server è già attivo (PID {running.pid}, porta {running.port}, modalità {running.mode}).[/yellow]"
+            )
+            console.print("Usa `llmctl stop`, `llmctl expose ...`, oppure rilancia con `--replace`.")
+            raise typer.Exit(code=1)
+        ok, msg = stop_server(disable_expose=True)
+        console.print(f"[dim]{msg}[/dim]")
+
+    gpu = query_gpu()
+    found = discover_models(cfg.models_path)
+    if not found and (router or not model or not Path(model).expanduser().is_file()):
+        console.print(f"[bold red]Nessun modello .gguf trovato in {cfg.models_path}[/bold red]")
+        raise typer.Exit(code=1)
+
+    kv_type = kv or cfg.kv_cache_type
+    use_mtp = cfg.enable_mtp if mtp is None else mtp
+    listen_port = port if port is not None else cfg.port
+    https_port = ts_port if ts_port is not None else cfg.tailscale_https_port
+    effective_key = cfg.api_key if api_key is None else api_key
+    effective_idle = cfg.idle_unload_seconds if idle is None else idle
+    effective_parallel = parallel if parallel is not None else cfg.parallel
+
+    selected_model: ModelInfo | None = None
+    interactive_used = False
+
+    if not router and model is None:
+        interactive_used = True
+        _print_gpu_banner(gpu)
+        console.print("")
+        plans = [
+            plan_model_runtime(
+                m,
+                gpu,
+                kv_type=kv_type,
+                enable_mtp=use_mtp,
+                safety_margin_mib=cfg.vram_safety_margin_mib,
+                cpu_threads=cfg.cpu_threads,
+            )
+            for m in found
+        ]
+
+        table = Table(title="Scegli cosa avviare", box=box.ROUNDED)
+        table.add_column("#", style="bold yellow", justify="right")
+        table.add_column("Modalità / Modello", style="bold cyan")
+        table.add_column("Peso", justify="right")
+        table.add_column("MTP", justify="center")
+        table.add_column("Fit RTX 4090", justify="center")
+        table.add_column("Ctx Auto", justify="right")
+
+        table.add_row(
+            "0",
+            "[bold green]Router Mode[/bold green] (tutti i modelli, hot-swap + auto-unload)",
+            "-",
+            "[green]Auto[/green]",
+            "[green]Dinamico[/green]",
+            "Per modello",
+        )
+        for idx, p in enumerate(plans, start=1):
+            table.add_row(
+                str(idx),
+                p.model.model_id,
+                f"{p.model.size_gib:.1f} GiB",
+                "[green]SÌ[/green]" if p.use_mtp else "[dim]-[/dim]",
+                _fit_badge(p.fit),
+                f"{p.ctx_size:,}",
+            )
+        console.print(table)
+
+        choice = IntPrompt.ask(
+            "Seleziona numero",
+            choices=[str(i) for i in range(0, len(found) + 1)],
+            default=0,
+        )
+        if choice == 0:
+            router = True
+        else:
+            selected_model = found[choice - 1]
+
+        if expose is None:
+            expose = Prompt.ask(
+                "Esposizione rete",
+                choices=["local", "tailscale", "tailscale-bind", "lan"],
+                default=cfg.default_expose,
+            )
+
+    expose_mode = (expose or cfg.default_expose).lower()
+    ts = get_tailscale_status()
+    bind_host, host_err = resolve_bind_host(expose_mode, ts=ts)
+    if host_err:
+        console.print(f"[bold red]Errore rete:[/bold red] {host_err}")
+        raise typer.Exit(code=1)
+
+    if router:
+        ini_text, plans = render_presets_ini(
+            found,
+            cfg,
+            gpu,
+            kv_type=kv_type,
+            enable_mtp=use_mtp,
+            parallel=effective_parallel,
+            include_hybrid=not exclude_hybrid,
+        )
+        if not plans:
+            console.print("[bold red]Nessun modello idoneo per generare presets.ini.[/bold red]")
+            raise typer.Exit(code=1)
+
+        if dry_run:
+            console.print(Panel(Syntax(ini_text, "ini", theme="monokai"), title=f"presets.ini ({PRESETS_FILE})"))
+            cmd = build_router_cmd(
+                cfg,
+                PRESETS_FILE,
+                host=bind_host,
+                port=listen_port,
+                api_key=effective_key,
+                idle_seconds=effective_idle,
+            )
+            console.print("[bold]Comando:[/bold]")
+            console.print(shlex.join(cmd))
+            return
+
+        write_presets_ini(PRESETS_FILE, ini_text)
+        cmd = build_router_cmd(
+            cfg,
+            PRESETS_FILE,
+            host=bind_host,
+            port=listen_port,
+            api_key=effective_key,
+            idle_seconds=effective_idle,
+        )
+        state = RuntimeState(
+            mode="router",
+            model_id=", ".join(p.model.model_id for p in plans),
+            host=bind_host,
+            port=listen_port,
+            expose=expose_mode,
+            tailscale_https_port=https_port,
+            api_key=effective_key,
+            presets_path=str(PRESETS_FILE),
+        )
+        console.print(f"[green]Generato presets.ini con {len(plans)} modelli in [cyan]{PRESETS_FILE}[/cyan][/green]")
+    else:
+        if selected_model is None:
+            assert model is not None
+            selected_model = resolve_model(model, found)
+            if selected_model is None:
+                console.print(f"[bold red]Modello non trovato o ambiguo:[/bold red] {model!r}")
+                console.print("Modelli disponibili:")
+                for m in found:
+                    console.print(f"  - [cyan]{m.model_id}[/cyan]")
+                raise typer.Exit(code=1)
+
+        plan = plan_model_runtime(
+            selected_model,
+            gpu,
+            kv_type=kv_type,
+            ctx_override=ctx,
+            enable_mtp=use_mtp,
+            safety_margin_mib=cfg.vram_safety_margin_mib,
+            cpu_threads=cfg.cpu_threads,
+        )
+        if not interactive_used:
+            _print_gpu_banner(gpu)
+        console.print(
+            f"[bold]Piano:[/bold] [cyan]{plan.model.model_id}[/cyan]  "
+            f"{_fit_badge(plan.fit)}  "
+            f"ngl=[bold]{plan.ngl}[/bold]  ctx=[bold]{plan.ctx_size:,}[/bold]  "
+            f"kv=[bold]{plan.kv_type}[/bold]  mtp=[bold]{'ON' if plan.use_mtp else 'OFF'}[/bold]"
+        )
+        for note in plan.notes:
+            console.print(f"  [dim]• {note}[/dim]")
+
+        cmd = build_single_model_cmd(
+            cfg,
+            plan,
+            host=bind_host,
+            port=listen_port,
+            api_key=effective_key,
+            parallel=effective_parallel,
+            idle_seconds=effective_idle,
+        )
+        if dry_run:
+            console.print("\n[bold]Comando:[/bold]")
+            console.print(shlex.join(cmd))
+            return
+
+        state = RuntimeState(
+            mode="single",
+            model_id=plan.model.model_id,
+            model_path=str(plan.model.path),
+            host=bind_host,
+            port=listen_port,
+            expose=expose_mode,
+            tailscale_https_port=https_port,
+            api_key=effective_key,
+        )
+
+    # Activate tailscale serve if requested
+    if expose_mode == "tailscale":
+        ok_ts, res_ts = enable_tailscale_serve(listen_port, https_port=https_port)
+        if ok_ts:
+            state.tailscale_url = res_ts
+        else:
+            console.print(f"[bold yellow]Avviso Tailscale serve fallito:[/bold yellow]\n{res_ts}")
+            console.print("[yellow]Il server verrà comunque avviato in locale (127.0.0.1).[/yellow]")
+            state.expose = "local"
+
+    if fg:
+        _print_connection_card(state, ts=ts)
+        console.print("[dim]Modalità foreground attiva — premi Ctrl+C per arrestare.[/dim]\n")
+        rc = start_foreground(cmd, state)
+        raise typer.Exit(code=rc)
+
+    with console.status("[bold cyan]Avvio llama-server e caricamento sulla RTX 4090...[/bold cyan]"):
+        ok, msg = start_background(cmd, state)
+
+    if not ok:
+        if state.expose == "tailscale":
+            disable_tailscale_serve(https_port=https_port)
+        console.print(f"[bold red]{msg}[/bold red]")
+        recent = tail_log(lines=35)
+        if recent:
+            console.print(Panel(recent, title="Ultime righe di log", border_style="red"))
+        raise typer.Exit(code=1)
+
+    console.print(f"[green]{msg}[/green]")
+    _print_connection_card(state, ts=ts)
+    if watch:
+        run_watch_dashboard(console, state)
+
+
+@app.command()
+def stop(
+    keep_expose: bool = typer.Option(False, "--keep-expose", help="Non disattivare `tailscale serve` all'arresto."),
+) -> None:
+    """Arresta llama-server e libera completamente la VRAM."""
+    ok, msg = stop_server(disable_expose=not keep_expose)
+    if ok:
+        console.print(f"[green]{msg}[/green]")
+    else:
+        console.print(f"[yellow]{msg}[/yellow]")
+
+
+@app.command()
+def restart() -> None:
+    """Riavvia il server con gli ultimi parametri usati."""
+    prev = load_state()
+    if prev is None or not prev.command:
+        console.print("[yellow]Nessuna sessione precedente trovata. Usa `llmctl start`.[/yellow]")
+        raise typer.Exit(code=1)
+
+    stop_server(disable_expose=False)
+
+    new_state = RuntimeState(
+        mode=prev.mode,
+        model_id=prev.model_id,
+        model_path=prev.model_path,
+        host=prev.host,
+        port=prev.port,
+        expose=prev.expose,
+        tailscale_https_port=prev.tailscale_https_port,
+        tailscale_url=prev.tailscale_url,
+        api_key=prev.api_key,
+        presets_path=prev.presets_path,
+    )
+    if new_state.expose == "tailscale":
+        ok_ts, res_ts = enable_tailscale_serve(new_state.port, https_port=new_state.tailscale_https_port)
+        if ok_ts:
+            new_state.tailscale_url = res_ts
+
+    with console.status("[bold cyan]Riavvio llama-server...[/bold cyan]"):
+        ok, msg = start_background(prev.command, new_state)
+
+    if not ok:
+        console.print(f"[bold red]{msg}[/bold red]")
+        console.print(Panel(tail_log(lines=30), title="Log", border_style="red"))
+        raise typer.Exit(code=1)
+
+    console.print(f"[green]{msg}[/green]")
+    _print_connection_card(new_state)
+
+
+@app.command()
+def expose(
+    mode: str = typer.Argument(
+        ...,
+        help="Modalità desiderata: tailscale (HTTPS serve) | tailscale-bind (IP 100.x) | lan (0.0.0.0) | off (solo locale).",
+    ),
+    ts_port: Optional[int] = typer.Option(None, "--ts-port", help="Porta HTTPS di tailscale serve (default: 443)."),
+) -> None:
+    """Attiva o disattiva al volo l'esposizione di rete (Tailscale / LAN / solo locale)."""
+    mode_norm = mode.lower()
+    if mode_norm == "local":
+        mode_norm = "off"
+    if mode_norm not in ("tailscale", "tailscale-bind", "lan", "off"):
+        console.print("[bold red]Modalità non valida.[/bold red] Usa: tailscale, tailscale-bind, lan, off.")
+        raise typer.Exit(code=1)
+
+    state = get_running_state()
+    cfg = load_config()
+    https_port = ts_port if ts_port is not None else (state.tailscale_https_port if state else cfg.tailscale_https_port)
+
+    if state is None:
+        if mode_norm == "off":
+            ok, msg = disable_tailscale_serve(https_port=https_port)
+            console.print(f"[green]{msg}[/green]" if ok else f"[yellow]{msg}[/yellow]")
+            return
+        console.print("[yellow]Nessun server llama-server attivo.[/yellow] Avvialo direttamente con:")
+        console.print(f"  [cyan]llmctl start --expose {mode_norm}[/cyan]")
+        raise typer.Exit(code=1)
+
+    ts = get_tailscale_status()
+
+    # Fast path: live toggle tailscale serve without restarting llama-server when already on 127.0.0.1
+    if mode_norm == "tailscale" and state.host == "127.0.0.1":
+        ok_ts, res_ts = enable_tailscale_serve(state.port, https_port=https_port)
+        if not ok_ts:
+            console.print(f"[bold red]Errore Tailscale serve:[/bold red]\n{res_ts}")
+            raise typer.Exit(code=1)
+        state.expose = "tailscale"
+        state.tailscale_https_port = https_port
+        state.tailscale_url = res_ts
+        save_state(state)
+        console.print("[green]Esposizione Tailscale HTTPS attivata senza riavviare il modello![/green]")
+        _print_connection_card(state, ts=ts)
+        return
+
+    if mode_norm == "off" and state.host == "127.0.0.1":
+        if state.expose == "tailscale":
+            ok_ts, msg_ts = disable_tailscale_serve(https_port=state.tailscale_https_port)
+            console.print(f"[green]{msg_ts}[/green]" if ok_ts else f"[yellow]{msg_ts}[/yellow]")
+        state.expose = "local"
+        state.tailscale_url = None
+        save_state(state)
+        _print_connection_card(state, ts=ts)
+        return
+
+    # Changing bind host requires cleanly restarting llama-server with the new --host argument
+    target_expose = "local" if mode_norm == "off" else mode_norm
+    new_host, host_err = resolve_bind_host(target_expose, ts=ts)
+    if host_err:
+        console.print(f"[bold red]Errore rete:[/bold red] {host_err}")
+        raise typer.Exit(code=1)
+
+    new_cmd = list(state.command)
+    if "--host" in new_cmd:
+        idx = new_cmd.index("--host")
+        if idx + 1 < len(new_cmd):
+            new_cmd[idx + 1] = new_host
+    else:
+        new_cmd.extend(["--host", new_host])
+
+    console.print(f"[cyan]Cambio bind host da {state.host} → {new_host} (riavvio rapido)...[/cyan]")
+    stop_server(disable_expose=True)
+
+    new_state = RuntimeState(
+        mode=state.mode,
+        model_id=state.model_id,
+        model_path=state.model_path,
+        host=new_host,
+        port=state.port,
+        expose=target_expose,
+        tailscale_https_port=https_port,
+        api_key=state.api_key,
+        presets_path=state.presets_path,
+    )
+    if target_expose == "tailscale":
+        ok_ts, res_ts = enable_tailscale_serve(new_state.port, https_port=https_port)
+        if not ok_ts:
+            console.print(f"[bold red]Errore Tailscale serve:[/bold red]\n{res_ts}")
+            raise typer.Exit(code=1)
+        new_state.tailscale_url = res_ts
+
+    with console.status("[bold cyan]Riavvio llama-server con nuova configurazione di rete...[/bold cyan]"):
+        ok, msg = start_background(new_cmd, new_state)
+
+    if not ok:
+        console.print(f"[bold red]{msg}[/bold red]")
+        raise typer.Exit(code=1)
+
+    console.print(f"[green]{msg}[/green]")
+    _print_connection_card(new_state, ts=ts)
+
+
+@app.command()
+def status() -> None:
+    """Mostra stato del server, modelli caricati, telemetria RTX 4090 e Tailscale."""
+    gpu = query_gpu()
+    ts = get_tailscale_status()
+    state = get_running_state()
+
+    _print_gpu_banner(gpu)
+    if gpu and gpu.processes:
+        proc_str = ", ".join(
+            f"{Path(p.name.split()[0]).name} (PID {p.pid}: {p.used_mib} MiB)" for p in gpu.processes
+        )
+        console.print(f"[dim]Processi GPU compute: {proc_str}[/dim]")
+    console.print("")
+
+    # Tailscale summary
+    if ts.running:
+        online_peers = sum(1 for p in ts.peers if p.online)
+        serve_data = get_tailscale_serve_status()
+        serve_active = bool(serve_data.get("Web") or serve_data.get("TCP"))
+        serve_badge = "[bold green]ATTIVO[/bold green]" if serve_active else "[dim]inattivo[/dim]"
+        console.print(
+            f"[bold]Tailscale:[/bold] [green]Online[/green]  "
+            f"IP: [cyan]{ts.ipv4}[/cyan]  "
+            f"DNS: [cyan]{ts.dns_name or ts.hostname}[/cyan]  "
+            f"Peer online: {online_peers}/{len(ts.peers)}  "
+            f"Serve HTTPS: {serve_badge}"
+        )
+    else:
+        console.print(f"[bold]Tailscale:[/bold] [yellow]Non attivo[/yellow] ({ts.error or ts.backend_state})")
+    console.print("")
+
+    if state is None:
+        console.print(Panel("Nessun server `llama-server` avviato da llmctl.", title="Server", border_style="yellow", expand=False))
+        return
+
+    hcode, hdata = api_health(state.port, api_key=state.api_key)
+    health_str = "[bold green]OK[/bold green]" if hcode == 200 else f"[yellow]HTTP {hcode}[/yellow]"
+    console.print(f"[bold]Health endpoint:[/bold] {health_str}")
+    _print_connection_card(state, ts=ts)
+
+    mcode, mdata = api_models(state.port, api_key=state.api_key)
+    if mcode == 200 and isinstance(mdata, dict) and mdata.get("data"):
+        mtbl = Table(title="Modelli Esposti (/models)", box=box.SIMPLE_HEAVY)
+        mtbl.add_column("Model ID", style="cyan")
+        mtbl.add_column("Stato", justify="center")
+        for item in mdata["data"]:
+            mid = str(item.get("id", "?"))
+            st = (item.get("status") or {}).get("value", "ready")
+            color = {"loaded": "bold green", "ready": "green", "loading": "yellow", "sleeping": "blue", "unloaded": "dim"}.get(st, "white")
+            mtbl.add_row(mid, f"[{color}]{st}[/{color}]")
+        console.print(mtbl)
+
+    scode, sdata = api_slots(state.port, api_key=state.api_key)
+    if scode == 200 and isinstance(sdata, list):
+        busy = sum(1 for s in sdata if s.get("is_processing"))
+        console.print(f"[dim]Slot attivi: {busy}/{len(sdata)}[/dim]")
+
+
+@app.command()
+def unload(
+    model: Optional[str] = typer.Argument(None, help="ID modello da scaricare (omesso = scarica tutti)."),
+    stop_if_single: bool = typer.Option(False, "--stop", help="Se in single-model mode, arresta il server per liberare VRAM."),
+) -> None:
+    """Libera immediatamente la VRAM della RTX 4090 (es. prima di giocare)."""
+    state = get_running_state()
+    if state is None:
+        console.print("[yellow]Nessun server attivo.[/yellow]")
+        return
+
+    if state.mode == "single":
+        if stop_if_single:
+            ok, msg = stop_server(disable_expose=False)
+            console.print(f"[green]{msg}[/green]" if ok else f"[yellow]{msg}[/yellow]")
+            return
+        console.print("[yellow]In Single-Model Mode il modello resta legato al processo.[/yellow]")
+        console.print("Esegui `llmctl unload --stop` o `llmctl stop` per liberare subito la VRAM.")
+        return
+
+    if model:
+        code, resp = api_unload_model(state.port, model, api_key=state.api_key)
+        if code == 200:
+            console.print(f"[green]Modello scaricato dalla VRAM:[/green] [cyan]{model}[/cyan]")
+        else:
+            console.print(f"[bold red]Errore unload (HTTP {code}):[/bold red] {resp}")
+            raise typer.Exit(code=1)
+    else:
+        unloaded, errors = api_unload_all(state.port, api_key=state.api_key)
+        if unloaded:
+            console.print(f"[green]Scaricati dalla VRAM:[/green] {', '.join(unloaded)}")
+        elif not errors:
+            console.print("[dim]Nessun modello era attualmente caricato in VRAM.[/dim]")
+        for err in errors:
+            console.print(f"[red]Errore:[/red] {err}")
+
+    time.sleep(0.5)
+    _print_gpu_banner(query_gpu())
+
+
+@app.command()
+def load(
+    model: str = typer.Argument(..., help="ID modello o sottostringa (es. q4, q5) da precaricare in VRAM."),
+) -> None:
+    """Precarica un modello specifico in VRAM (Router Mode)."""
+    state = get_running_state()
+    if state is None:
+        console.print("[yellow]Nessun server attivo. Avvia con `llmctl start --router`.[/yellow]")
+        raise typer.Exit(code=1)
+
+    mcode, mdata = api_models(state.port, api_key=state.api_key)
+    target_id = model
+    if mcode == 200 and isinstance(mdata, dict):
+        ids = [str(x.get("id", "")) for x in mdata.get("data") or []]
+        if model not in ids:
+            matches = [i for i in ids if model.lower() in i.lower()]
+            if len(matches) == 1:
+                target_id = matches[0]
+
+    with console.status(f"[bold cyan]Caricamento {target_id} in VRAM...[/bold cyan]"):
+        code, resp = api_load_model(state.port, target_id, api_key=state.api_key)
+
+    if code == 200:
+        console.print(f"[green]Modello pronto in VRAM:[/green] [cyan]{target_id}[/cyan]")
+        _print_gpu_banner(query_gpu())
+    else:
+        console.print(f"[bold red]Errore load (HTTP {code}):[/bold red] {resp}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def watch(
+    interval: float = typer.Option(0.4, "--interval", "-i", help="Intervallo di aggiornamento in secondi (default: 0.4)."),
+    lines: int = typer.Option(16, "--lines", "-n", help="Numero di righe di log visibili nel pannello inferiore."),
+) -> None:
+    """Dashboard live: tok/s in tempo reale, MTP accept rate, RTX 4090 e log in diretta."""
+    state = get_running_state()
+    if state is None:
+        console.print("[yellow]Nessun server llama-server attivo. Avvialo prima con `llmctl start`.[/yellow]")
+        raise typer.Exit(code=1)
+    run_watch_dashboard(console, state, interval=interval, log_lines=lines)
+
+
+@app.command()
+def logs(
+    lines: int = typer.Option(60, "--lines", "-n", help="Numero di righe da mostrare."),
+    follow: bool = typer.Option(False, "--follow", "-f", help="Segui i log in tempo reale."),
+) -> None:
+    """Visualizza i log di llama-server."""
+    if not LOG_FILE.exists():
+        console.print(f"[yellow]Nessun file di log trovato in {LOG_FILE}[/yellow]")
+        return
+    if follow:
+        try:
+            subprocess.run(["tail", "-n", str(lines), "-f", str(LOG_FILE)], check=False)
+        except KeyboardInterrupt:
+            pass
+    else:
+        console.print(tail_log(LOG_FILE, lines=lines))
+
+
+@app.command()
+def test(
+    model: Optional[str] = typer.Argument(None, help="Model ID da testare (opzionale)."),
+    prompt: str = typer.Option("Spiega in una frase cos'è FlashAttention.", "--prompt", "-p"),
+    max_tokens: int = typer.Option(80, "--max-tokens", "-n"),
+) -> None:
+    """Invia una richiesta OpenAI-compatible di test e misura latenza e tok/s."""
+    state = get_running_state()
+    if state is None:
+        console.print("[yellow]Nessun server attivo. Avvialo prima con `llmctl start`.[/yellow]")
+        raise typer.Exit(code=1)
+
+    target_model = model
+    if not target_model:
+        mcode, mdata = api_models(state.port, api_key=state.api_key)
+        if mcode == 200 and isinstance(mdata, dict) and mdata.get("data"):
+            # Prefer an already-loaded model, otherwise the first one
+            items = mdata["data"]
+            loaded = [x["id"] for x in items if (x.get("status") or {}).get("value") == "loaded"]
+            target_model = loaded[0] if loaded else items[0]["id"]
+        else:
+            target_model = (state.model_id or "default").split(",")[0].strip()
+
+    with console.status(f"[bold cyan]Test inferenza su {target_model}...[/bold cyan]"):
+        code, data, elapsed = api_test_chat(
+            state.port, target_model, api_key=state.api_key, prompt=prompt, max_tokens=max_tokens
+        )
+
+    if code != 200 or not isinstance(data, dict):
+        console.print(f"[bold red]Test fallito (HTTP {code}):[/bold red] {data}")
+        raise typer.Exit(code=1)
+
+    choices = data.get("choices") or []
+    content = ""
+    if choices:
+        msg = choices[0].get("message") or {}
+        content = (msg.get("content") or msg.get("reasoning_content") or "").strip()
+
+    timings = data.get("timings") or {}
+    pp_tps = timings.get("prompt_per_second")
+    tg_tps = timings.get("predicted_per_second")
+    usage = data.get("usage") or {}
+
+    console.print(Panel(content or "[dim](risposta vuota)[/dim]", title=f"Risposta — {target_model}", border_style="cyan"))
+    stats = [f"Tempo totale: [bold]{elapsed:.2f}s[/bold]"]
+    if pp_tps:
+        stats.append(f"Prompt: [bold green]{pp_tps:.1f} tok/s[/bold green]")
+    if tg_tps:
+        stats.append(f"Generazione: [bold green]{tg_tps:.1f} tok/s[/bold green]")
+    if usage.get("completion_tokens"):
+        stats.append(f"Token generati: {usage['completion_tokens']}")
+    console.print("  |  ".join(stats))
+
+
+@app.command()
+def bench(
+    model: Optional[str] = typer.Argument(None, help="Model ID o sottostringa (es. q4, q5, q8)."),
+    prompt_tokens: int = typer.Option(512, "--prompt", "-p", help="Numero token di prompt."),
+    gen_tokens: int = typer.Option(128, "--gen", "-n", help="Numero token da generare."),
+    repetitions: int = typer.Option(3, "--reps", "-r", help="Numero di ripetizioni."),
+    kv: Optional[str] = typer.Option(None, "--kv", help="Quantizzazione KV cache (default: da config)."),
+) -> None:
+    """Esegue llama-bench sulla RTX 4090 per misurare i tok/s reali del modello."""
+    cfg = load_config()
+    _ensure_binary(cfg.llama_bench_bin, "llama-bench")
+
+    found = discover_models(cfg.models_path)
+    if not found:
+        console.print(f"[bold red]Nessun modello trovato in {cfg.models_path}[/bold red]")
+        raise typer.Exit(code=1)
+
+    selected: ModelInfo | None
+    if model is None:
+        for idx, m in enumerate(found, start=1):
+            console.print(f"  [yellow]{idx}[/yellow]. [cyan]{m.model_id}[/cyan] ({m.size_gib:.1f} GiB)")
+        choice = IntPrompt.ask("Modello da testare", choices=[str(i) for i in range(1, len(found) + 1)], default=1)
+        selected = found[choice - 1]
+    else:
+        selected = resolve_model(model, found)
+        if selected is None:
+            console.print(f"[bold red]Modello non trovato:[/bold red] {model!r}")
+            raise typer.Exit(code=1)
+
+    gpu = query_gpu()
+    kv_type = kv or cfg.kv_cache_type
+    plan = plan_model_runtime(selected, gpu, kv_type=kv_type, cpu_threads=cfg.cpu_threads)
+
+    cmd = [
+        str(cfg.llama_bench_bin),
+        "-m", str(selected.path),
+        "-p", str(prompt_tokens),
+        "-n", str(gen_tokens),
+        "-r", str(repetitions),
+        "-b", str(cfg.batch_size),
+        "-ub", str(cfg.ubatch_size),
+        "-fa", "1",
+        "-ctk", kv_type,
+        "-ctv", kv_type,
+        "-t", str(cfg.cpu_threads),
+    ]
+    if plan.fit == "hybrid":
+        cmd.extend(["-fitt", str(cfg.vram_safety_margin_mib)])
+    else:
+        cmd.extend(["-ngl", "999"])
+
+    console.print(f"[bold cyan]Benchmark:[/bold cyan] {shlex.join(cmd)}\n")
+    env = os.environ.copy()
+    if Path("/usr/local/cuda/lib64").is_dir():
+        env["LD_LIBRARY_PATH"] = f"/usr/local/cuda/lib64:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    rc = subprocess.run(cmd, env=env, check=False).returncode
+    raise typer.Exit(code=rc)
+
+
+@app.command()
+def presets(
+    output: Optional[Path] = typer.Option(None, "--output", "-o", help="Percorso file presets.ini da scrivere."),
+    kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache (q8_0, q4_0, f16)."),
+    exclude_hybrid: bool = typer.Option(False, "--exclude-hybrid", help="Escludi modelli che superano la VRAM."),
+    write: bool = typer.Option(True, "--write/--no-write", help="Scrive il file su disco."),
+) -> None:
+    """Genera e mostra presets.ini ottimizzato per tutti i modelli rilevati."""
+    cfg = load_config()
+    gpu = query_gpu()
+    found = discover_models(cfg.models_path)
+    if not found:
+        console.print(f"[yellow]Nessun modello trovato in {cfg.models_path}[/yellow]")
+        raise typer.Exit(code=1)
+
+    ini_text, _plans = render_presets_ini(
+        found, cfg, gpu, kv_type=kv, include_hybrid=not exclude_hybrid
+    )
+    target = output or PRESETS_FILE
+    if write:
+        write_presets_ini(target, ini_text)
+        console.print(f"[green]Scritto {target}[/green]")
+    console.print(Panel(Syntax(ini_text, "ini", theme="monokai"), title=str(target)))
+
+
+@app.command()
+def update(
+    reconfigure: bool = typer.Option(False, "--reconfigure", help="Riesegui anche cmake configure (sm_89 + native)."),
+) -> None:
+    """Aggiorna llama.cpp da GitHub e ricompila llama-server e llama-bench per RTX 4090."""
+    cfg = load_config()
+    repo = cfg.llama_cpp_path
+    if not (repo / ".git").exists():
+        console.print(f"[bold red]Repository git non trovato in {repo}[/bold red]")
+        raise typer.Exit(code=1)
+
+    env = os.environ.copy()
+    if Path("/usr/local/cuda/bin").is_dir():
+        env["PATH"] = f"/usr/local/cuda/bin:{env.get('PATH', '')}"
+
+    console.print(f"[cyan]git pull in {repo}...[/cyan]")
+    subprocess.run(["git", "-C", str(repo), "pull", "--ff-only"], check=True, env=env)
+
+    if reconfigure or not (repo / "build" / "build.ninja").exists():
+        console.print("[cyan]Configurazione CMake (CUDA sm_89 + GGML_NATIVE)...[/cyan]")
+        subprocess.run(
+            [
+                "cmake",
+                "-S", str(repo),
+                "-B", str(repo / "build"),
+                "-G", "Ninja",
+                "-DGGML_CUDA=ON",
+                "-DCMAKE_CUDA_ARCHITECTURES=89",
+                "-DGGML_NATIVE=ON",
+            ],
+            check=True,
+            env=env,
+        )
+
+    jobs = str(os.cpu_count() or 16)
+    console.print(f"[cyan]Compilazione llama-server e llama-bench (-j{jobs})...[/cyan]")
+    subprocess.run(
+        [
+            "cmake",
+            "--build", str(repo / "build"),
+            "--config", "Release",
+            "--target", "llama-server", "llama-bench",
+            "-j", jobs,
+        ],
+        check=True,
+        env=env,
+    )
+    console.print("[bold green]Aggiornamento completato![/bold green]")
+
+
+@app.command()
+def service(
+    system: bool = typer.Option(
+        False,
+        "--system",
+        help="Genera unit systemd di sistema (/etc/systemd/system, ideale per Wake-on-LAN prima del login).",
+    ),
+    expose_mode: str = typer.Option(
+        "tailscale-bind",
+        "--expose",
+        "-e",
+        help="Bind del servizio: local | tailscale-bind | lan.",
+    ),
+    install: bool = typer.Option(False, "--install", help="Installa la unit utente in ~/.config/systemd/user/."),
+) -> None:
+    """Genera (o installa) la unit systemd per avviare il Router Server automaticamente."""
+    cfg = load_config()
+    _ensure_binary(cfg.llama_server_bin, "llama-server")
+    gpu = query_gpu()
+    found = discover_models(cfg.models_path)
+    if not found:
+        console.print(f"[yellow]Nessun modello trovato in {cfg.models_path}[/yellow]")
+        raise typer.Exit(code=1)
+
+    ini_text, _ = render_presets_ini(found, cfg, gpu)
+    write_presets_ini(PRESETS_FILE, ini_text)
+
+    ts = get_tailscale_status()
+    bind_host, host_err = resolve_bind_host(expose_mode, ts=ts)
+    if host_err:
+        console.print(f"[bold red]Errore rete:[/bold red] {host_err}")
+        raise typer.Exit(code=1)
+
+    unit_text = render_systemd_unit(
+        cfg,
+        PRESETS_FILE,
+        host=bind_host,
+        port=cfg.port,
+        api_key=cfg.api_key,
+        idle_seconds=cfg.idle_unload_seconds,
+        user_mode=not system,
+    )
+
+    if system:
+        unit_out = CONFIG_FILE.parent / "llama-server.service"
+        unit_out.parent.mkdir(parents=True, exist_ok=True)
+        unit_out.write_text(unit_text, encoding="utf-8")
+        console.print(Panel(Syntax(unit_text, "ini", theme="monokai"), title="Unit systemd (system — Wake-on-LAN)"))
+        console.print("[bold]Per installarla e attivarla al boot (prima del login):[/bold]")
+        console.print(f"  sudo cp {unit_out} /etc/systemd/system/llama-server.service")
+        console.print("  sudo systemctl daemon-reload")
+        console.print("  sudo systemctl enable --now llama-server")
+        if expose_mode == "tailscale-bind":
+            console.print("\n[bold]Regole firewalld per tailscale0:[/bold]")
+            for line in firewalld_hint_for_tailscale(cfg.port):
+                console.print(f"  {line}")
+        return
+
+    user_unit_path = Path.home() / ".config" / "systemd" / "user" / "llama-server.service"
+    console.print(Panel(Syntax(unit_text, "ini", theme="monokai"), title=str(user_unit_path)))
+    if install:
+        user_unit_path.parent.mkdir(parents=True, exist_ok=True)
+        user_unit_path.write_text(unit_text, encoding="utf-8")
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+        console.print(f"[green]Unit installata in {user_unit_path}[/green]")
+        console.print("Attivala con: [cyan]systemctl --user enable --now llama-server[/cyan]")
+    else:
+        console.print("Aggiungi `--install` per scriverla in ~/.config/systemd/user/ o `--system` per il boot headless.")
+
+
+@app.command()
+def config(
+    set_items: list[str] = typer.Option([], "--set", "-s", help="Imposta chiave=valore (es. --set port=8080 --set api_key=sk-xyz)."),
+    reset: bool = typer.Option(False, "--reset", help="Ripristina i valori predefiniti."),
+) -> None:
+    """Visualizza o modifica la configurazione persistente (~/.config/llmctl/config.toml)."""
+    cfg = AppConfig() if reset else load_config()
+    if reset:
+        save_config(cfg)
+        console.print(f"[green]Configurazione ripristinata in {CONFIG_FILE}[/green]")
+
+    if set_items:
+        fields = AppConfig.__dataclass_fields__
+        for item in set_items:
+            if "=" not in item:
+                console.print(f"[red]Formato non valido:[/red] {item!r} (usa chiave=valore)")
+                raise typer.Exit(code=1)
+            k, v = item.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k not in fields:
+                console.print(f"[red]Chiave sconosciuta:[/red] {k!r}. Valide: {', '.join(fields)}")
+                raise typer.Exit(code=1)
+            cur = getattr(cfg, k)
+            if isinstance(cur, bool):
+                setattr(cfg, k, v.lower() in ("1", "true", "yes", "on", "si", "sì"))
+            elif isinstance(cur, int):
+                setattr(cfg, k, int(v))
+            elif isinstance(cur, float):
+                setattr(cfg, k, float(v))
+            else:
+                setattr(cfg, k, v)
+        save_config(cfg)
+        console.print(f"[green]Configurazione salvata in {CONFIG_FILE}[/green]")
+
+    tbl = Table(title=f"Configurazione ({CONFIG_FILE})", box=box.ROUNDED)
+    tbl.add_column("Chiave", style="cyan")
+    tbl.add_column("Valore", style="bold")
+    for k, v in asdict(cfg).items():
+        tbl.add_row(k, str(v))
+    console.print(tbl)
+
+
+if __name__ == "__main__":
+    app()
