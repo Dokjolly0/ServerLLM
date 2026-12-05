@@ -62,3 +62,11 @@ llmctl service --system --expose tailscale-bind
 - **Modalità `tailscale-bind`:**
   - `llama-server` fa bind solo su `127.0.0.1,<IP-Tailscale>` (es. `100.74.249.108:8080`).
   - Richiede l'apertura della porta 8080 sulla zona `trusted` di `firewalld` per `tailscale0`.
+
+## Documentazione Completa
+
+- [Setup su Fedora Linux (RTX 4090 + CUDA + llama.cpp)](docs/setup-fedora.md) — installazione CUDA Toolkit con RPM Fusion, compilazione `sm_89`, download modelli Xet e regole VRAM
+- [Rete, Tailscale, Firewall e Wake-on-LAN](docs/networking-tailscale.md) — modalità `tailscale serve`, `tailscale-bind`, `firewalld` e servizio headless `systemd`
+- [Riferimento Completo CLI (`llmctl`)](docs/cli-reference.md) — tutti i comandi, opzioni, file di configurazione e logica del pianificatore VRAM/MTP
+- [Client, Web UI e Agent Harness](docs/clients-and-harnesses.md) — Open WebUI, Cherry Studio, Roo Code, Cline, OpenCode e troubleshooting
+
