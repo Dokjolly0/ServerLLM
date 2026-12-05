@@ -1,0 +1,224 @@
+"""Unit tests for llmctl GGUF parser, VRAM planner, presets generator, and network helpers."""
+
+from __future__ import annotations
+
+import struct
+from pathlib import Path
+
+from llmctl.config import AppConfig
+from llmctl.gguf import GGUF_MAGIC, ModelInfo, inspect_gguf, resolve_model
+from llmctl.gpu import GpuInfo, plan_model_runtime
+from llmctl.monitor import LiveThroughputTracker, render_sparkline
+from llmctl.presets import build_router_cmd, build_single_model_cmd, render_presets_ini
+from llmctl.server import parse_prometheus_metrics
+from llmctl.tailscale import TailscaleStatus, resolve_bind_host
+
+
+def _pack_gguf_str(s: str) -> bytes:
+    raw = s.encode("utf-8")
+    return struct.pack("<Q", len(raw)) + raw
+
+
+def _write_synthetic_gguf(path: Path, *, with_mtp_tensor: bool = True, block_count: int = 64) -> Path:
+    """Create a minimal valid GGUF v3 file with metadata and tensor headers."""
+    kvs: list[bytes] = []
+    # general.architecture = "qwen35" (STRING = 8)
+    kvs.append(_pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str("qwen35"))
+    # qwen35.block_count = 64 (UINT32 = 4)
+    kvs.append(_pack_gguf_str("qwen35.block_count") + struct.pack("<II", 4, block_count))
+    # qwen35.context_length = 262144 (UINT32 = 4)
+    kvs.append(_pack_gguf_str("qwen35.context_length") + struct.pack("<II", 4, 262144))
+    # qwen35.embedding_length = 5120 (UINT32 = 4)
+    kvs.append(_pack_gguf_str("qwen35.embedding_length") + struct.pack("<II", 4, 5120))
+    # qwen35.attention.head_count = 24 (UINT32 = 4)
+    kvs.append(_pack_gguf_str("qwen35.attention.head_count") + struct.pack("<II", 4, 24))
+    # qwen35.attention.head_count_kv = [0,0,0,4,...] hybrid array (ARRAY = 9, elem UINT32 = 4)
+    kv_heads = [4 if (i + 1) % 4 == 0 else 0 for i in range(block_count)]
+    kvs.append(
+        _pack_gguf_str("qwen35.attention.head_count_kv")
+        + struct.pack("<IIQ", 9, 4, len(kv_heads))
+        + b"".join(struct.pack("<I", x) for x in kv_heads)
+    )
+    # qwen35.attention.key_length = 256 (UINT32 = 4)
+    kvs.append(_pack_gguf_str("qwen35.attention.key_length") + struct.pack("<II", 4, 256))
+
+    tensors = ["token_embd.weight", "blk.0.attn_q.weight"]
+    if with_mtp_tensor:
+        tensors.append(f"blk.{block_count}.mtp.fc.weight")
+
+    tensor_bytes = bytearray()
+    for tname in tensors:
+        tensor_bytes += _pack_gguf_str(tname)
+        tensor_bytes += struct.pack("<I", 2)  # n_dims
+        tensor_bytes += struct.pack("<QQ", 5120, 5120)
+        tensor_bytes += struct.pack("<IQ", 0, 0)  # ggml_type, offset
+
+    header = GGUF_MAGIC + struct.pack("<IQQ", 3, len(tensors), len(kvs))
+    path.write_bytes(header + b"".join(kvs) + bytes(tensor_bytes))
+    return path
+
+
+def _mock_rtx_4090(used_mib: int = 2600) -> GpuInfo:
+    total = 24564
+    return GpuInfo(
+        index=0,
+        name="NVIDIA GeForce RTX 4090",
+        total_mib=total,
+        used_mib=used_mib,
+        free_mib=total - used_mib,
+        temperature_c=32,
+        power_draw_w=30.0,
+        power_limit_w=450.0,
+        utilization_pct=5,
+        persistence_mode=True,
+        processes=[],
+    )
+
+
+def test_gguf_parser_detects_architecture_hybrid_kv_and_mtp(tmp_path: Path) -> None:
+    p_mtp = _write_synthetic_gguf(tmp_path / "Qwen3.8-27B-Q4_K_P.gguf", with_mtp_tensor=True)
+    info = inspect_gguf(p_mtp)
+    assert info.parse_error is None
+    assert info.architecture == "qwen35"
+    assert info.quantization == "Q4_K_P"
+    assert info.block_count == 64
+    assert info.kv_layer_count == 16
+    assert info.head_count_kv == 4
+    assert info.effective_head_dim_k == 256
+    assert info.has_mtp is True
+
+    p_no_mtp = _write_synthetic_gguf(tmp_path / "Llama-3-8B-Q8_0.gguf", with_mtp_tensor=False)
+    info2 = inspect_gguf(p_no_mtp)
+    assert info2.has_mtp is False
+    assert info2.quantization == "Q8_0"
+
+
+def test_vram_planner_rtx_4090_profiles(tmp_path: Path) -> None:
+    gpu = _mock_rtx_4090(used_mib=2600)  # 21964 MiB free
+
+    m_q4 = ModelInfo(
+        model_id="Qwen3.8-27B-Q4_K_P",
+        path=tmp_path / "q4.gguf",
+        size_bytes=int(17.0 * 1024**3),
+        architecture="qwen35",
+        quantization="Q4_K_P",
+        block_count=64,
+        kv_layer_count=16,
+        head_count_kv=4,
+        key_length=256,
+        context_length=262144,
+        has_mtp=True,
+        mtp_source="tensor:blk.64.mtp.fc.weight",
+    )
+    plan_q4 = plan_model_runtime(m_q4, gpu, kv_type="q8_0", cpu_threads=16)
+    assert plan_q4.fit == "full_vram"
+    assert plan_q4.ngl == "all"
+    assert plan_q4.use_mtp is True
+    assert plan_q4.ctx_size >= 32768
+
+    m_q8 = ModelInfo(
+        model_id="Qwen3.8-27B-Q8_K_P",
+        path=tmp_path / "q8.gguf",
+        size_bytes=int(30.0 * 1024**3),
+        architecture="qwen35",
+        quantization="Q8_K_P",
+        block_count=64,
+        kv_layer_count=16,
+        head_count_kv=4,
+        key_length=256,
+        context_length=262144,
+        has_mtp=True,
+    )
+    plan_q8 = plan_model_runtime(m_q8, gpu, kv_type="q8_0", cpu_threads=16)
+    assert plan_q8.fit == "hybrid"
+    assert plan_q8.ngl == "auto"
+    assert plan_q8.cpu_threads == 16
+    assert plan_q8.use_mtp is False
+
+
+def test_presets_ini_and_commands(tmp_path: Path) -> None:
+    cfg = AppConfig(models_dir=str(tmp_path), llama_cpp_dir="/projects/ServerLLM/llama.cpp")
+    gpu = _mock_rtx_4090()
+
+    m1 = ModelInfo(
+        model_id="Qwen-Q4_K_P",
+        path=tmp_path / "Qwen-Q4_K_P.gguf",
+        size_bytes=int(17.0 * 1024**3),
+        block_count=64,
+        kv_layer_count=16,
+        head_count_kv=4,
+        key_length=256,
+        has_mtp=True,
+    )
+    m2 = ModelInfo(
+        model_id="Other-Q4_K_M",
+        path=tmp_path / "Other-Q4_K_M.gguf",
+        size_bytes=int(8.0 * 1024**3),
+        block_count=32,
+        kv_layer_count=32,
+        head_count_kv=8,
+        key_length=128,
+        has_mtp=False,
+    )
+
+    ini, plans = render_presets_ini([m1, m2], cfg, gpu)
+    assert "version = 1" in ini
+    assert "parallel = 1" in ini
+    assert "n-parallel" not in ini
+    assert len(plans) == 2
+
+    # MTP appears only under Qwen-Q4_K_P, not globally or under Other-Q4_K_M
+    qwen_section = ini.split("[Qwen-Q4_K_P]")[1].split("[Other-Q4_K_M]")[0]
+    other_section = ini.split("[Other-Q4_K_M]")[1]
+    assert "spec-type = draft-mtp" in qwen_section
+    assert "spec-type = draft-mtp" not in other_section
+
+    cmd_single = build_single_model_cmd(cfg, plans[0], host="127.0.0.1", port=8080, api_key="sk-test")
+    assert "--spec-type" in cmd_single
+    assert "draft-mtp" in cmd_single
+    assert "--parallel" in cmd_single
+
+    cmd_router = build_router_cmd(cfg, tmp_path / "presets.ini", host="127.0.0.1,100.74.249.108", port=8080, api_key="sk-test")
+    assert "--models-preset" in cmd_router
+    assert "--models-max" in cmd_router
+
+
+def test_resolve_bind_host_and_model_lookup(tmp_path: Path) -> None:
+    ts = TailscaleStatus(installed=True, running=True, ipv4="100.74.249.108", dns_name="pc-4090-fedora.tail.ts.net")
+    assert resolve_bind_host("local", ts) == ("127.0.0.1", None)
+    assert resolve_bind_host("tailscale", ts) == ("127.0.0.1", None)
+    assert resolve_bind_host("tailscale-bind", ts) == ("127.0.0.1,100.74.249.108", None)
+    assert resolve_bind_host("lan", ts) == ("0.0.0.0", None)
+
+    models = [
+        ModelInfo(model_id="Qwen3.8-27B-Q4_K_P", path=tmp_path / "q4.gguf", size_bytes=10),
+        ModelInfo(model_id="Qwen3.8-27B-Q5_K_P", path=tmp_path / "q5.gguf", size_bytes=10),
+    ]
+    assert resolve_model("q4", models) == models[0]
+    assert resolve_model("q5", models) == models[1]
+    assert resolve_model("qwen", models) is None  # ambiguous
+
+
+def test_prometheus_metrics_and_live_tps_tracker() -> None:
+    raw = """
+# HELP llamacpp:tokens_predicted_total Number of generation tokens processed
+llamacpp:tokens_predicted_total 240
+llamacpp:predicted_tokens_seconds 74.5
+llamacpp:spec_decode_num_draft_tokens_total 100
+llamacpp:spec_decode_num_accepted_tokens_total 78
+llamacpp:requests_processing 1
+"""
+    m = parse_prometheus_metrics(raw)
+    assert m["llamacpp:tokens_predicted_total"] == 240.0
+    assert m["llamacpp:predicted_tokens_seconds"] == 74.5
+    assert m["llamacpp:spec_decode_num_accepted_tokens_total"] == 78.0
+
+    tracker = LiveThroughputTracker()
+    slot_t0 = [{"id": 0, "id_task": 7, "n_ctx": 65536, "is_processing": True, "n_prompt_tokens": 50, "next_token": [{"n_decoded": 10}]}]
+    slot_t1 = [{"id": 0, "id_task": 7, "n_ctx": 65536, "is_processing": True, "n_prompt_tokens": 50, "next_token": [{"n_decoded": 45}]}]
+    tracker.update(slot_t0, m, now=100.0)
+    tracker.update(slot_t1, m, now=100.5)
+    assert tracker.is_generating is True
+    assert round(tracker.live_gen_tps, 1) == 70.0
+    assert len(render_sparkline(list(tracker.history))) == 2
+
