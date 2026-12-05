@@ -188,7 +188,7 @@ def main(
 
 @app.command()
 def models(
-    kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache per stima VRAM (q8_0, q4_0, f16)."),
+    kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache (auto, q8_0, q4_0, f16)."),
     mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Considera MTP speculative decoding."),
     as_json: bool = typer.Option(False, "--json", help="Output in formato JSON."),
 ) -> None:
@@ -252,7 +252,7 @@ def models(
     table.add_column("Quant", justify="center")
     table.add_column("MTP", justify="center")
     table.add_column("Fit 4090", justify="center")
-    table.add_column("Ctx", justify="right")
+    table.add_column("Ctx (KV)", justify="right")
     table.add_column("VRAM", justify="right")
 
     for idx, plan in enumerate(plans, start=1):
@@ -267,7 +267,7 @@ def models(
             m.quantization,
             mtp_badge,
             _fit_badge(plan.fit),
-            f"{plan.ctx_size:,}",
+            f"{plan.ctx_size:,} ({plan.kv_type})",
             f"{plan.est_total_vram_mib / 1024:.1f} GiB",
         )
 
@@ -286,8 +286,9 @@ def start(
     ),
     port: Optional[int] = typer.Option(None, "--port", "-p", help="Porta locale llama-server (default: 8080)."),
     ts_port: Optional[int] = typer.Option(None, "--ts-port", help="Porta HTTPS di tailscale serve (default: 443)."),
-    ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Override dimensione contesto (es. 49152, 65536)."),
-    kv: Optional[str] = typer.Option(None, "--kv", help="Quantizzazione KV cache (q8_0, q4_0, f16)."),
+    ctx: Optional[int] = typer.Option(None, "--ctx", "-c", help="Override dimensione contesto (es. 98304, 131072)."),
+    kv: Optional[str] = typer.Option(None, "--kv", help="Quantizzazione KV cache (auto, q8_0, q4_0, f16)."),
+    cache_ram: Optional[int] = typer.Option(None, "--cache-ram", help="RAM in MiB per prompt cache multi-agente (default: auto da RAM sistema)."),
     mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Abilita/disabilita speculative decoding MTP."),
     parallel: Optional[int] = typer.Option(None, "--parallel", "-np", help="Numero di slot paralleli (default: 1)."),
     idle: Optional[int] = typer.Option(None, "--idle", help="Secondi di inattività prima di scaricare la VRAM (0 = disabilitato)."),
@@ -326,6 +327,7 @@ def start(
     effective_key = cfg.api_key if api_key is None else api_key
     effective_idle = cfg.idle_unload_seconds if idle is None else idle
     effective_parallel = parallel if parallel is not None else cfg.parallel
+    effective_cache_ram = cfg.cache_ram_mib if cache_ram is None else cache_ram
 
     selected_model: ModelInfo | None = None
     interactive_used = False
@@ -352,7 +354,7 @@ def start(
         table.add_column("Peso", justify="right")
         table.add_column("MTP", justify="center")
         table.add_column("Fit RTX 4090", justify="center")
-        table.add_column("Ctx Auto", justify="right")
+        table.add_column("Ctx Auto (KV)", justify="right")
 
         table.add_row(
             "0",
@@ -369,7 +371,7 @@ def start(
                 f"{p.model.size_gib:.1f} GiB",
                 "[green]SÌ[/green]" if p.use_mtp else "[dim]-[/dim]",
                 _fit_badge(p.fit),
-                f"{p.ctx_size:,}",
+                f"{p.ctx_size:,} ({p.kv_type})",
             )
         console.print(table)
 
@@ -405,6 +407,7 @@ def start(
             kv_type=kv_type,
             enable_mtp=use_mtp,
             parallel=effective_parallel,
+            cache_ram_mib=effective_cache_ram,
             include_hybrid=not exclude_hybrid,
         )
         if not plans:
@@ -471,7 +474,8 @@ def start(
             f"[bold]Piano:[/bold] [cyan]{plan.model.model_id}[/cyan]  "
             f"{_fit_badge(plan.fit)}  "
             f"ngl=[bold]{plan.ngl}[/bold]  ctx=[bold]{plan.ctx_size:,}[/bold]  "
-            f"kv=[bold]{plan.kv_type}[/bold]  mtp=[bold]{'ON' if plan.use_mtp else 'OFF'}[/bold]"
+            f"kv=[bold]{plan.kv_type}[/bold]  cache-ram=[bold]{effective_cache_ram // 1024}GiB[/bold]  "
+            f"mtp=[bold]{'ON' if plan.use_mtp else 'OFF'}[/bold]"
         )
         for note in plan.notes:
             console.print(f"  [dim]• {note}[/dim]")
@@ -484,6 +488,7 @@ def start(
             api_key=effective_key,
             parallel=effective_parallel,
             idle_seconds=effective_idle,
+            cache_ram_mib=effective_cache_ram,
         )
         if dry_run:
             console.print("\n[bold]Comando:[/bold]")
@@ -944,8 +949,8 @@ def bench(
         "-b", str(cfg.batch_size),
         "-ub", str(cfg.ubatch_size),
         "-fa", "1",
-        "-ctk", kv_type,
-        "-ctv", kv_type,
+        "-ctk", plan.kv_type,
+        "-ctv", plan.kv_type,
         "-t", str(cfg.cpu_threads),
     ]
     if plan.fit == "hybrid":
