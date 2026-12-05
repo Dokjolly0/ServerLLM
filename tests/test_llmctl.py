@@ -85,6 +85,7 @@ def test_gguf_parser_detects_architecture_hybrid_kv_and_mtp(tmp_path: Path) -> N
     assert info.kv_layer_count == 16
     assert info.head_count_kv == 4
     assert info.effective_head_dim_k == 256
+    assert info.is_hybrid_attention is True
     assert info.has_mtp is True
 
     p_no_mtp = _write_synthetic_gguf(tmp_path / "Llama-3-8B-Q8_0.gguf", with_mtp_tensor=False)
@@ -110,11 +111,16 @@ def test_vram_planner_rtx_4090_profiles(tmp_path: Path) -> None:
         has_mtp=True,
         mtp_source="tensor:blk.64.mtp.fc.weight",
     )
-    plan_q4 = plan_model_runtime(m_q4, gpu, kv_type="q8_0", cpu_threads=16)
+    plan_q4 = plan_model_runtime(m_q4, gpu, kv_type="auto", cpu_threads=16)
     assert plan_q4.fit == "full_vram"
     assert plan_q4.ngl == "all"
     assert plan_q4.use_mtp is True
-    assert plan_q4.ctx_size >= 32768
+    assert plan_q4.kv_type == "q4_0"
+    assert plan_q4.ctx_size >= 98304
+
+    plan_q4_q8 = plan_model_runtime(m_q4, gpu, kv_type="q8_0", cpu_threads=16)
+    assert plan_q4_q8.kv_type == "q8_0"
+    assert plan_q4_q8.ctx_size >= 49152
 
     m_q8 = ModelInfo(
         model_id="Qwen3.8-27B-Q8_K_P",
@@ -148,6 +154,7 @@ def test_presets_ini_and_commands(tmp_path: Path) -> None:
         kv_layer_count=16,
         head_count_kv=4,
         key_length=256,
+        is_hybrid_attention=True,
         has_mtp=True,
     )
     m2 = ModelInfo(
@@ -158,24 +165,31 @@ def test_presets_ini_and_commands(tmp_path: Path) -> None:
         kv_layer_count=32,
         head_count_kv=8,
         key_length=128,
+        is_hybrid_attention=False,
         has_mtp=False,
     )
 
-    ini, plans = render_presets_ini([m1, m2], cfg, gpu)
+    ini, plans = render_presets_ini([m1, m2], cfg, gpu, cache_ram_mib=24576)
     assert "version = 1" in ini
     assert "parallel = 1" in ini
+    assert "cache-ram = 24576" in ini
     assert "n-parallel" not in ini
     assert len(plans) == 2
 
-    # MTP appears only under Qwen-Q4_K_P, not globally or under Other-Q4_K_M
+    # MTP appears only under Qwen-Q4_K_P; cache-reuse appears only on non-hybrid Other-Q4_K_M
     qwen_section = ini.split("[Qwen-Q4_K_P]")[1].split("[Other-Q4_K_M]")[0]
     other_section = ini.split("[Other-Q4_K_M]")[1]
     assert "spec-type = draft-mtp" in qwen_section
+    assert "cache-reuse" not in qwen_section
     assert "spec-type = draft-mtp" not in other_section
+    assert "cache-reuse = 256" in other_section
 
-    cmd_single = build_single_model_cmd(cfg, plans[0], host="127.0.0.1", port=8080, api_key="sk-test")
+    cmd_single = build_single_model_cmd(cfg, plans[0], host="127.0.0.1", port=8080, api_key="sk-test", cache_ram_mib=24576)
     assert "--spec-type" in cmd_single
     assert "draft-mtp" in cmd_single
+    assert "--cache-ram" in cmd_single
+    assert "24576" in cmd_single
+    assert "--cache-reuse" not in cmd_single
     assert "--parallel" in cmd_single
 
     cmd_router = build_router_cmd(cfg, tmp_path / "presets.ini", host="127.0.0.1,100.74.249.108", port=8080, api_key="sk-test")

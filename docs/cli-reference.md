@@ -52,8 +52,9 @@ Opzioni principali:
 - `-p, --port <int>` — porta locale (default `8080`)
 - `--ts-port <int>` — porta HTTPS per `tailscale serve` (default `443`)
 - `-c, --ctx <int>` — override della finestra di contesto
-- `--kv <q8_0|q4_0|f16|bf16>` — quantizzazione della KV cache
-- `--mtp / --no-mtp` — forza attivazione o disattivazione di `draft-mtp`
+- `--kv <auto|q8_0|q4_0|f16|bf16>` — quantizzazione della KV cache (default `auto`: usa `q8_0` se ≥ 96K entrano in VRAM, altrimenti passa a `q4_0` FlashAttention nativo per arrivare a 96K–128K)
+- `--cache-ram <MiB>` — RAM per prompt cache multi-agente (default: auto ~50% della RAM di sistema, fino a 32 GiB sui 64 GB)
+- `--mtp / --no-mtp` — forza attivazione o disattivazione di `draft-mtp` (default `spec-draft-n-max = 4`, `p-min = 0.8`)
 - `-np, --parallel <int>` — numero slot paralleli (default `1` per massima banda singolo utente)
 - `--idle <sec>` — secondi di inattività prima di scaricare la VRAM (`0` = disabilitato)
 - `--api-key <key>` — chiave Bearer API (`""` per disabilitare autenticazione)
@@ -116,7 +117,8 @@ llmctl config --reset          # Ripristina i default
 
 ## 3. Come funziona l'ottimizzazione automatica
 
-1. **Parsing GGUF nativo:** legge `block_count`, `attention.head_count_kv` (inclusi array per layer e `full_attention_interval` per architetture ibride come Qwen 3.5 / 3.8 con DeltaNet), `key_length`, `value_length`, `context_length` e rileva automaticamente le teste **MTP** (`nextn_predict_layers` o tensori `mtp`/`blk.<N>`).
-2. **Pianificazione VRAM dinamica:** interroga `nvidia-smi` per leggere la VRAM realmente libera (tenendo conto dell'overhead di KDE Plasma o altre app aperte) e sceglie automaticamente il `ctx-size` massimo sicuro mantenendo un margine (`vram_safety_margin_mib = 1024`) più `--fit on --fit-target 1024` come rete di sicurezza anti-OOM.
-3. **Modalità ibrida intelligente (es. `Q8_K_P` 30 GB):** imposta `n-gpu-layers = auto` con `--fit on` (massimizzando i layer in VRAM), limita i thread CPU ai soli **core fisici** (`cpu_threads = 16` sul Ryzen 9 7950X3D, evitando il degrado SMT) e disattiva MTP sull'offload PCIe.
-4. **Parametri CUDA ad alte prestazioni:** `flash-attn = on`, `cache-type-k/v = q8_0`, `batch-size = 2048`, `ubatch-size = 512`, `parallel = 1`, `cache-reuse = 256`, `--jinja`, `--metrics`.
+1. **Parsing GGUF nativo:** legge `block_count`, `attention.head_count_kv` (inclusi array per layer e `full_attention_interval` per architetture ibride come Qwen 3.5 / 3.8 con DeltaNet), `key_length`, `value_length`, `context_length` e rileva automaticamente le teste **MTP** (`nextn_predict_layers` o tensori `mtp`/`blk.<N>`) e i modelli con attenzione ibrida (omettendo `--cache-reuse` dove non supportato).
+2. **Pianificazione VRAM & KV dinamica (`kv = auto`):** interroga `nvidia-smi` per leggere la VRAM realmente libera (tenendo conto dell'overhead di KDE Plasma e del workspace di picco) e sceglie `q8_0` se ≥ 96K token entrano comodamente, oppure `q4_0` simmetrico (FlashAttention nativo) per portare `Q4_K_P` fino a **96K–128K** e `Q5_K_P` a **24K–48K** in Full VRAM con `--fit on --fit-target 1024`.
+3. **Prompt Cache RAM automatica (`--cache-ram`):** dimensionata automaticamente su ~50% della RAM di sistema (fino a **32 GiB** sui 64 GB DDR5), eliminando le espulsioni di cache durante workflow multi-agente paralleli.
+4. **Modalità ibrida intelligente (es. `Q8_K_P` 30 GB):** imposta `n-gpu-layers = auto` con `--fit on` (massimizzando i layer in VRAM), limita i thread CPU ai soli **core fisici** (`cpu_threads = 16` sul Ryzen 9 7950X3D, evitando il degrado SMT) e disattiva MTP sull'offload PCIe.
+5. **Parametri CUDA ad alte prestazioni:** `flash-attn = on`, `batch-size = 2048`, `ubatch-size = 512`, `parallel = 1` (con `--kv-unified` automatico se `parallel > 1`), `spec-draft-n-max = 4`, `--jinja`, `--metrics`.
