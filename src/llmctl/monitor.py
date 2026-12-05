@@ -164,6 +164,51 @@ def _style_log_lines(raw_text: str) -> Text:
     return out
 
 
+@dataclass
+class RamInfo:
+    total_mib: int
+    used_mib: int
+    available_mib: int
+    server_rss_mib: int | None = None
+
+
+def query_ram(pid: int | None = None) -> RamInfo | None:
+    """Read system RAM usage from /proc/meminfo and optional process RSS from /proc/<pid>/status."""
+    total_kb = 0
+    avail_kb = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+    except (OSError, ValueError):
+        return None
+
+    if total_kb <= 0:
+        return None
+
+    total_mib = total_kb // 1024
+    avail_mib = avail_kb // 1024
+    used_mib = max(0, total_mib - avail_mib)
+
+    rss_mib: int | None = None
+    if pid and pid > 0:
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        rss_mib = int(line.split()[1]) // 1024
+                        break
+        except (OSError, ValueError):
+            pass
+
+    return RamInfo(total_mib=total_mib, used_mib=used_mib, available_mib=avail_mib, server_rss_mib=rss_mib)
+
+
 def build_watch_renderable(
     state: RuntimeState,
     gpu: GpuInfo | None,
@@ -171,6 +216,7 @@ def build_watch_renderable(
     tracker: LiveThroughputTracker,
     log_text: str,
     alive: bool,
+    ram: RamInfo | None = None,
 ) -> Group:
     # Top status bar
     status_badge = "[bold green]ONLINE[/bold green]" if alive else "[bold red]OFFLINE[/bold red]"
@@ -246,7 +292,7 @@ def build_watch_renderable(
 
     tp_panel = Panel("\n".join(tp_lines), title="[bold cyan]Throughput & Token Real-Time[/bold cyan]", box=box.ROUNDED)
 
-    # Right panel: RTX 4090 GPU Telemetry
+    # Right panel: RTX 4090 & System RAM Telemetry
     if gpu is not None:
         util_color = "bold green" if gpu.utilization_pct >= 50 else "cyan"
         gpu_lines = [
@@ -254,13 +300,17 @@ def build_watch_renderable(
             f"[bold]VRAM:[/bold]   {_vram_bar_compact(gpu.used_mib, gpu.total_mib)}",
             f"[bold]Libera:[/bold] [bold]{gpu.free_gib:.1f} GiB[/bold]   [bold]GPU Util:[/bold] [{util_color}]{gpu.utilization_pct}%[/{util_color}]",
             f"[bold]Temp:[/bold]   {gpu.temperature_c}°C       [bold]Power:[/bold]    {gpu.power_draw_w:.0f} / {gpu.power_limit_w:.0f} W",
-            f"[bold]Mode:[/bold]   {state.mode.upper()}   [bold]Expose:[/bold]   [green]{state.expose}[/green]",
-            f"[bold]Log:[/bold]    [dim]{state.log_file}[/dim]",
         ]
     else:
         gpu_lines = ["[yellow]Telemetria nvidia-smi non disponibile.[/yellow]"]
 
-    gpu_panel = Panel("\n".join(gpu_lines), title="[bold magenta]RTX 4090 Live[/bold magenta]", box=box.ROUNDED)
+    if ram is not None:
+        rss_note = f" [dim](srv: {ram.server_rss_mib / 1024:.1f} GiB)[/dim]" if ram.server_rss_mib is not None else ""
+        gpu_lines.append(f"[bold]RAM:[/bold]    {_vram_bar_compact(ram.used_mib, ram.total_mib)}{rss_note}")
+
+    gpu_lines.append(f"[bold]Mode:[/bold]   {state.mode.upper()}   [bold]Expose:[/bold]   [green]{state.expose}[/green]")
+
+    gpu_panel = Panel("\n".join(gpu_lines), title="[bold magenta]RTX 4090 & RAM Live[/bold magenta]", box=box.ROUNDED)
 
     grid.add_row(tp_panel, gpu_panel)
 
@@ -292,11 +342,12 @@ def run_watch_dashboard(
     def _snapshot() -> Group:
         alive = is_pid_llama_server(state.pid)
         gpu = query_gpu()
+        ram = query_ram(state.pid if alive else None)
         _, metrics = api_metrics(state.port, api_key=state.api_key) if alive else (0, {})
         _, slots = api_slots(state.port, api_key=state.api_key) if alive else (0, [])
         tracker.update(slots, metrics)
         logs = tail_log(log_path, lines=log_lines)
-        return build_watch_renderable(state, gpu, metrics, tracker, logs, alive)
+        return build_watch_renderable(state, gpu, metrics, tracker, logs, alive, ram=ram)
 
     with Live(_snapshot(), console=console, refresh_per_second=max(1, int(round(1.0 / max(0.1, interval)))), screen=False) as live:
         try:
