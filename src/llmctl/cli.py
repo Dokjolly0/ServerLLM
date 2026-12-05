@@ -118,6 +118,10 @@ def _print_connection_card(state: RuntimeState, ts: TailscaleStatus | None = Non
     if state.model_id:
         lines.append(f"[bold]Modello:[/bold]       [cyan]{state.model_id}[/cyan]")
     lines.append(f"[bold]Esposizione:[/bold]   [bold green]{state.expose}[/bold green]  (bind: {state.host}:{state.port})")
+    if state.sleep_inhibit and state.sleep_inhibit != "off":
+        lines.append(f"[bold]Sospensione:[/bold]   [bold green]BLOCCATA[/bold green] ({state.sleep_inhibit} — ripristinata allo stop)")
+    else:
+        lines.append("[bold]Sospensione:[/bold]   [yellow]Non inibita[/yellow]")
     lines.append(f"[bold]API Locale:[/bold]    {local_base}/v1")
     lines.append(f"[bold]Web UI:[/bold]        {local_base}")
 
@@ -295,6 +299,7 @@ def start(
     api_key: Optional[str] = typer.Option(None, "--api-key", help="API key Bearer (vuota = nessuna auth)."),
     exclude_hybrid: bool = typer.Option(False, "--exclude-hybrid", help="In Router Mode, esclude modelli che non entrano in VRAM."),
     replace: bool = typer.Option(False, "--replace", help="Se un server è già attivo, lo riavvia."),
+    inhibit: Optional[bool] = typer.Option(None, "--inhibit/--no-inhibit", help="Impedisci la sospensione del PC finché il server è attivo (default: ON)."),
     watch: bool = typer.Option(False, "--watch", "-w", help="Apri subito la dashboard live (tok/s + GPU + log) dopo l'avvio."),
     fg: bool = typer.Option(False, "--fg", help="Esegui in foreground mostrando i log in diretta."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Mostra il comando e presets.ini senza avviare il server."),
@@ -328,6 +333,7 @@ def start(
     effective_idle = cfg.idle_unload_seconds if idle is None else idle
     effective_parallel = parallel if parallel is not None else cfg.parallel
     effective_cache_ram = cfg.cache_ram_mib if cache_ram is None else cache_ram
+    effective_inhibit = cfg.prevent_sleep if inhibit is None else inhibit
 
     selected_model: ModelInfo | None = None
     interactive_used = False
@@ -446,6 +452,7 @@ def start(
             tailscale_https_port=https_port,
             api_key=effective_key,
             presets_path=str(PRESETS_FILE),
+            prevent_sleep=effective_inhibit,
         )
         console.print(f"[green]Generato presets.ini con {len(plans)} modelli in [cyan]{PRESETS_FILE}[/cyan][/green]")
     else:
@@ -504,6 +511,7 @@ def start(
             expose=expose_mode,
             tailscale_https_port=https_port,
             api_key=effective_key,
+            prevent_sleep=effective_inhibit,
         )
 
     # Activate tailscale serve if requested
@@ -573,6 +581,7 @@ def restart() -> None:
         tailscale_url=prev.tailscale_url,
         api_key=prev.api_key,
         presets_path=prev.presets_path,
+        prevent_sleep=prev.prevent_sleep,
     )
     if new_state.expose == "tailscale":
         ok_ts, res_ts = enable_tailscale_serve(new_state.port, https_port=new_state.tailscale_https_port)
@@ -674,6 +683,7 @@ def expose(
         tailscale_https_port=https_port,
         api_key=state.api_key,
         presets_path=state.presets_path,
+        prevent_sleep=state.prevent_sleep,
     )
     if target_expose == "tailscale":
         ok_ts, res_ts = enable_tailscale_serve(new_state.port, https_port=https_port)

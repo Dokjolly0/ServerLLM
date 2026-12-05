@@ -60,6 +60,7 @@ Opzioni principali:
 - `--api-key <key>` — chiave Bearer API (`""` per disabilitare autenticazione)
 - `--exclude-hybrid` — in Router Mode esclude i modelli che superano la VRAM fisica
 - `--replace` — arresta e sostituisce un server già attivo
+- `--inhibit / --no-inhibit` — impedisce la sospensione automatica del PC (via `systemd-inhibit --what=sleep:idle` + `kde-inhibit --power` su KDE Plasma) finché il server è attivo; al termine o con `llmctl stop` il blocco viene rilasciato automaticamente (default: attivo)
 - `-w, --watch` — apre subito la dashboard live dopo l'avvio
 - `--fg` — esecuzione in foreground con log sul terminale (Ctrl+C arresta e pulisce `tailscale serve`)
 - `--dry-run` — stampa `presets.ini` e comando finale senza avviare il processo

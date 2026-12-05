@@ -77,6 +77,7 @@ class AppConfig:
     vram_safety_margin_mib: int = 1024
     cpu_threads: int = field(default_factory=detect_physical_cores)
     enable_mtp: bool = True
+    prevent_sleep: bool = True
 
     @property
     def models_path(self) -> Path:
@@ -108,6 +109,8 @@ class RuntimeState:
     tailscale_url: str | None = None
     api_key: str = ""
     presets_path: str | None = None
+    prevent_sleep: bool = True
+    sleep_inhibit: str = "off"
     command: list[str] = field(default_factory=list)
     started_at: str | None = None
     log_file: str = str(LOG_FILE)

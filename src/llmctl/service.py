@@ -17,16 +17,22 @@ def render_systemd_unit(
     api_key: str,
     idle_seconds: int,
     user_mode: bool = True,
+    prevent_sleep: bool = True,
 ) -> str:
     """Render a systemd unit file for llama-server in Router Mode."""
-    exec_args = [
+    exec_args: list[str] = []
+    if prevent_sleep:
+        exec_args.append(
+            '/usr/bin/systemd-inhibit --what=sleep:idle --who=llmctl --why="llama-server active" --mode=block'
+        )
+    exec_args.extend([
         str(cfg.llama_server_bin),
         f"--models-preset {presets_path}",
         "--models-max 1",
         f"--host {host}",
         f"--port {port}",
         "--metrics",
-    ]
+    ])
     if api_key:
         exec_args.append(f'--api-key "{api_key}"')
     if idle_seconds > 0:

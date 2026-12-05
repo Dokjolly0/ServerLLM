@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -17,18 +18,95 @@ from llmctl.config import LOG_FILE, RuntimeState, clear_state, load_state, save_
 from llmctl.tailscale import disable_tailscale_serve
 
 
-def is_pid_llama_server(pid: int | None) -> bool:
-    """Verify PID exists and belongs to a llama-server process."""
-    if not pid or pid <= 0:
-        return False
+def _read_proc_cmdline(pid: int) -> str:
     cmdline_path = Path(f"/proc/{pid}/cmdline")
     if not cmdline_path.exists():
-        return False
+        return ""
     try:
-        cmdline = cmdline_path.read_bytes().decode("utf-8", errors="replace")
-        return "llama-server" in cmdline
+        return cmdline_path.read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
     except OSError:
+        return ""
+
+
+def _read_proc_comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _child_pids(pid: int) -> list[int]:
+    children: list[int] = []
+    task_dir = Path(f"/proc/{pid}/task")
+    if not task_dir.is_dir():
+        return children
+    try:
+        for tid_dir in task_dir.iterdir():
+            cfile = tid_dir / "children"
+            if cfile.exists():
+                raw = cfile.read_text(encoding="utf-8", errors="replace").strip()
+                for tok in raw.split():
+                    if tok.isdigit():
+                        children.append(int(tok))
+    except OSError:
+        pass
+    return children
+
+
+def find_llama_server_pid(root_pid: int | None, _depth: int = 0) -> int | None:
+    """Resolve the actual llama-server PID even when wrapped in systemd-inhibit / kde-inhibit."""
+    if not root_pid or root_pid <= 0 or _depth > 5:
+        return None
+    if _read_proc_comm(root_pid) == "llama-server":
+        return root_pid
+    for child in _child_pids(root_pid):
+        found = find_llama_server_pid(child, _depth=_depth + 1)
+        if found is not None:
+            return found
+    return None
+
+
+def is_pid_llama_server(pid: int | None) -> bool:
+    """Verify PID exists and either is llama-server or wraps llama-server."""
+    if not pid or pid <= 0:
         return False
+    if find_llama_server_pid(pid) is not None:
+        return True
+    cmdline = _read_proc_cmdline(pid)
+    return "llama-server" in cmdline
+
+
+def wrap_with_sleep_inhibit(cmd: list[str], *, enabled: bool = True) -> tuple[list[str], str]:
+    """Wrap command with systemd-inhibit (and kde-inhibit on KDE Plasma) to prevent system sleep."""
+    if not enabled:
+        return list(cmd), "off"
+
+    prefix: list[str] = []
+    modes: list[str] = []
+
+    systemd_inhibit = shutil.which("systemd-inhibit")
+    if systemd_inhibit:
+        prefix.extend([
+            systemd_inhibit,
+            "--what=sleep:idle",
+            "--who=llmctl",
+            "--why=llama-server is running",
+            "--mode=block",
+        ])
+        modes.append("systemd")
+
+    kde_inhibit = shutil.which("kde-inhibit")
+    has_kde_session = bool(
+        os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        and (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+    )
+    if kde_inhibit and has_kde_session:
+        prefix.extend([kde_inhibit, "--power"])
+        modes.append("kde")
+
+    if not modes:
+        return list(cmd), "off"
+    return prefix + list(cmd), "+".join(modes)
 
 
 def get_running_state() -> RuntimeState | None:
@@ -224,12 +302,14 @@ def start_background(
     wait_timeout: float = 90.0,
     log_path: Path = LOG_FILE,
 ) -> tuple[bool, str]:
-    """Spawn llama-server detached in the background and wait until ready."""
+    """Spawn llama-server detached in the background (with optional sleep inhibit) and wait until ready."""
+    launch_cmd, inhibit_mode = wrap_with_sleep_inhibit(cmd, enabled=state.prevent_sleep)
+
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fh = open(log_path, "wb")
     try:
         proc = subprocess.Popen(
-            cmd,
+            launch_cmd,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
@@ -240,7 +320,8 @@ def start_background(
         log_fh.close()
 
     state.pid = proc.pid
-    state.command = cmd
+    state.command = list(cmd)
+    state.sleep_inhibit = inhibit_mode
     state.log_file = str(log_path)
     state.started_at = datetime.now(timezone.utc).isoformat()
     save_state(state)
@@ -266,15 +347,20 @@ def start_background(
 
 def start_foreground(cmd: list[str], state: RuntimeState) -> int:
     """Run llama-server attached to the current terminal with clean Ctrl+C cleanup."""
-    state.command = cmd
+    launch_cmd, inhibit_mode = wrap_with_sleep_inhibit(cmd, enabled=state.prevent_sleep)
+    state.command = list(cmd)
+    state.sleep_inhibit = inhibit_mode
     state.started_at = datetime.now(timezone.utc).isoformat()
-    proc = subprocess.Popen(cmd, env=_build_env())
+    proc = subprocess.Popen(launch_cmd, env=_build_env(), start_new_session=True)
     state.pid = proc.pid
     save_state(state)
 
     def _forward_signal(signum: int, _frame: Any) -> None:
-        if proc.poll() is None:
-            proc.send_signal(signum)
+        target = find_llama_server_pid(proc.pid) or proc.pid
+        try:
+            os.kill(target, signum)
+        except OSError:
+            pass
 
     old_int = signal.signal(signal.SIGINT, _forward_signal)
     old_term = signal.signal(signal.SIGTERM, _forward_signal)
@@ -289,29 +375,35 @@ def start_foreground(cmd: list[str], state: RuntimeState) -> int:
 
 
 def stop_server(*, disable_expose: bool = True, timeout: float = 10.0) -> tuple[bool, str]:
-    """Stop the tracked llama-server process and optionally disable Tailscale serve."""
+    """Stop the tracked llama-server process (releasing any sleep inhibitor) and optionally disable Tailscale serve."""
     state = load_state()
     if state is None:
         return False, "Nessun server tracciato da llmctl."
 
     msgs: list[str] = []
     if state.pid and is_pid_llama_server(state.pid):
+        leaf_pid = find_llama_server_pid(state.pid) or state.pid
         try:
-            os.kill(state.pid, signal.SIGTERM)
+            os.kill(leaf_pid, signal.SIGTERM)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 if not is_pid_llama_server(state.pid):
                     break
                 time.sleep(0.2)
             if is_pid_llama_server(state.pid):
-                os.kill(state.pid, signal.SIGKILL)
-                msgs.append(f"Processo PID {state.pid} terminato forzatamente (SIGKILL).")
+                try:
+                    os.killpg(os.getpgid(state.pid), signal.SIGKILL)
+                except OSError:
+                    os.kill(leaf_pid, signal.SIGKILL)
+                msgs.append(f"Processo PID {leaf_pid} terminato forzatamente (SIGKILL).")
             else:
-                msgs.append(f"llama-server (PID {state.pid}) arrestato.")
+                msgs.append(f"llama-server (PID {leaf_pid}) arrestato.")
+            if state.sleep_inhibit and state.sleep_inhibit != "off":
+                msgs.append("Blocco sospensione PC rilasciato.")
         except ProcessLookupError:
             msgs.append("Il processo era già terminato.")
         except PermissionError as exc:
-            return False, f"Permesso negato per terminare PID {state.pid}: {exc}"
+            return False, f"Permesso negato per terminare PID {leaf_pid}: {exc}"
     else:
         msgs.append("Nessun processo llama-server attivo (stato ripulito).")
 

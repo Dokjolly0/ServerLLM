@@ -10,7 +10,8 @@ from llmctl.gguf import GGUF_MAGIC, ModelInfo, inspect_gguf, resolve_model
 from llmctl.gpu import GpuInfo, plan_model_runtime
 from llmctl.monitor import LiveThroughputTracker, render_sparkline
 from llmctl.presets import build_router_cmd, build_single_model_cmd, render_presets_ini
-from llmctl.server import parse_prometheus_metrics
+from llmctl.server import parse_prometheus_metrics, wrap_with_sleep_inhibit
+from llmctl.service import render_systemd_unit
 from llmctl.tailscale import TailscaleStatus, resolve_bind_host
 
 
@@ -235,4 +236,23 @@ llamacpp:requests_processing 1
     assert tracker.is_generating is True
     assert round(tracker.live_gen_tps, 1) == 70.0
     assert len(render_sparkline(list(tracker.history))) == 2
+
+
+def test_sleep_inhibit_wrapper_and_systemd_unit(tmp_path: Path) -> None:
+    base = ["/usr/bin/llama-server", "--port", "8080"]
+    unwrapped, mode_off = wrap_with_sleep_inhibit(base, enabled=False)
+    assert unwrapped == base
+    assert mode_off == "off"
+
+    wrapped, mode_on = wrap_with_sleep_inhibit(base, enabled=True)
+    assert wrapped[-2:] == ["--port", "8080"]
+    assert mode_on != "off"
+    assert "systemd" in mode_on
+
+    cfg = AppConfig()
+    unit = render_systemd_unit(
+        cfg, tmp_path / "presets.ini", host="127.0.0.1", port=8080, api_key="sk", idle_seconds=1800
+    )
+    assert "systemd-inhibit --what=sleep:idle" in unit
+
 

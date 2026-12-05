@@ -17,7 +17,7 @@ from rich.text import Text
 
 from llmctl.config import LOG_FILE, RuntimeState
 from llmctl.gpu import GpuInfo, query_gpu
-from llmctl.server import api_metrics, api_slots, is_pid_llama_server, tail_log
+from llmctl.server import api_metrics, api_slots, find_llama_server_pid, is_pid_llama_server, tail_log
 
 _SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -310,7 +310,14 @@ def build_watch_renderable(
         rss_note = f" [dim](srv: {ram.server_rss_mib / 1024:.1f} GiB)[/dim]" if ram.server_rss_mib is not None else ""
         gpu_lines.append(f"[bold]RAM:[/bold]    {_vram_bar_compact(ram.used_mib, ram.total_mib)}{rss_note}")
 
-    gpu_lines.append(f"[bold]Mode:[/bold]   {state.mode.upper()}   [bold]Expose:[/bold]   [green]{state.expose}[/green]")
+    inhibit_badge = (
+        f"[green]{state.sleep_inhibit}[/green]"
+        if state.sleep_inhibit and state.sleep_inhibit != "off"
+        else "[yellow]off[/yellow]"
+    )
+    gpu_lines.append(
+        f"[bold]Mode:[/bold]   {state.mode.upper()}   [bold]Expose:[/bold] [green]{state.expose}[/green]   [bold]No-Sleep:[/bold] {inhibit_badge}"
+    )
 
     gpu_panel = Panel("\n".join(gpu_lines), title="[bold magenta]RTX 4090 & RAM Live[/bold magenta]", box=box.ROUNDED)
 
@@ -344,7 +351,8 @@ def run_watch_dashboard(
     def _snapshot() -> Group:
         alive = is_pid_llama_server(state.pid)
         gpu = query_gpu()
-        ram = query_ram(state.pid if alive else None)
+        srv_pid = find_llama_server_pid(state.pid) if alive else None
+        ram = query_ram(srv_pid or (state.pid if alive else None))
         _, metrics = api_metrics(state.port, api_key=state.api_key) if alive else (0, {})
         _, slots = api_slots(state.port, api_key=state.api_key) if alive else (0, [])
         tracker.update(slots, metrics)
