@@ -24,7 +24,7 @@ _KV_BYTES_PER_ELEMENT: dict[str, float] = {
     "iq4_nl": 0.5625,
 }
 
-_CTX_LADDER = [131072, 98304, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 4096]
+_CTX_LADDER = [131072, 114688, 98304, 81920, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 4096]
 
 
 @dataclass
@@ -168,11 +168,36 @@ def estimate_kv_mib_per_1k_tokens(model: ModelInfo, kv_type: str = "q8_0") -> fl
     return 96.0 * (bpe / 1.0625)
 
 
+def _best_ctx_for_budget(
+    model: ModelInfo,
+    kv_type: str,
+    remaining_for_kv: int,
+    model_max_ctx: int,
+    max_auto_ctx: int = 131072,
+) -> tuple[int | None, int]:
+    """Return (largest_fitting_ctx, est_kv_mib) or (None, min_kv_mib) if < 8192."""
+    kv_per_1k = estimate_kv_mib_per_1k_tokens(model, kv_type=kv_type)
+    min_kv = int(round((8192 / 1024.0) * kv_per_1k))
+    if remaining_for_kv < min_kv:
+        return None, min_kv
+
+    cap = min(model_max_ctx, max_auto_ctx)
+    chosen = 8192
+    for candidate in _CTX_LADDER:
+        if candidate > cap:
+            continue
+        needed = (candidate / 1024.0) * kv_per_1k
+        if needed <= remaining_for_kv:
+            chosen = candidate
+            break
+    return chosen, int(round((chosen / 1024.0) * kv_per_1k))
+
+
 def plan_model_runtime(
     model: ModelInfo,
     gpu: GpuInfo | None,
     *,
-    kv_type: str = "q8_0",
+    kv_type: str = "auto",
     ctx_override: int | None = None,
     enable_mtp: bool = True,
     safety_margin_mib: int = 1024,
@@ -181,9 +206,9 @@ def plan_model_runtime(
 ) -> RuntimePlan:
     """Calculate optimal llama-server runtime parameters for a model on the detected GPU.
 
-    If `use_total_vram_budget=True` (e.g. for static presets.ini generation), assumes
-    typical desktop overhead (~1.2 GiB) rather than momentary free VRAM if another model
-    is currently loaded.
+    When `kv_type="auto"`, selects `q8_0` if >= 96K context already fits comfortably,
+    otherwise switches to FlashAttention-native symmetric `q4_0` to maximize context
+    (e.g. 96K-128K on RTX 4090) without spilling out of VRAM.
     """
     notes: list[str] = []
 
@@ -202,14 +227,36 @@ def plan_model_runtime(
         weights_mib += int(round(model.mmproj_path.stat().st_size / (1024**2)))
 
     use_mtp = bool(enable_mtp and model.has_mtp)
-    # Compute graph / CUDA workspace / cuBLAS scratchpad overhead
-    compute_overhead_mib = 550 + (300 if use_mtp else 0)
+    # Peak CUDA compute graph + activation workspace + DeltaNet/MTP buffers
+    compute_overhead_mib = 900 + (300 if use_mtp else 0)
 
-    kv_per_1k = estimate_kv_mib_per_1k_tokens(model, kv_type=kv_type)
     model_max_ctx = model.context_length if model.context_length > 0 else 131072
     remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
 
-    # Minimum viable KV for full-VRAM operation (8192 tokens)
+    # Resolve "auto" KV cache quantization: prefer q8_0 if >= 98304 fits, else upgrade ctx with q4_0
+    effective_kv = kv_type.lower()
+    if effective_kv == "auto":
+        q8_ctx, _ = _best_ctx_for_budget(model, "q8_0", remaining_for_kv, model_max_ctx)
+        q4_ctx, _ = _best_ctx_for_budget(model, "q4_0", remaining_for_kv, model_max_ctx)
+
+        if ctx_override is not None:
+            needed_q8 = (min(ctx_override, model_max_ctx) / 1024.0) * estimate_kv_mib_per_1k_tokens(model, "q8_0")
+            if needed_q8 <= remaining_for_kv:
+                effective_kv = "q8_0"
+            else:
+                effective_kv = "q4_0"
+                notes.append("KV cache auto-impostata a q4_0 per far rientrare il contesto richiesto in VRAM.")
+        elif q8_ctx is not None and (q8_ctx >= 98304 or q8_ctx >= model_max_ctx):
+            effective_kv = "q8_0"
+        elif q4_ctx is not None and (q8_ctx is None or q4_ctx > q8_ctx):
+            effective_kv = "q4_0"
+            notes.append(
+                f"KV cache auto-ottimizzata a q4_0 (FlashAttention nativo) per estendere il contesto a {q4_ctx:,} token in VRAM."
+            )
+        else:
+            effective_kv = "q8_0"
+
+    kv_per_1k = estimate_kv_mib_per_1k_tokens(model, kv_type=effective_kv)
     min_full_vram_kv = int(round((8192 / 1024.0) * kv_per_1k))
 
     if remaining_for_kv < min_full_vram_kv:
@@ -227,7 +274,7 @@ def plan_model_runtime(
             fit="hybrid",
             ngl="auto",
             ctx_size=chosen_ctx,
-            kv_type=kv_type,
+            kv_type=effective_kv,
             use_mtp=use_mtp,
             cpu_threads=cpu_threads,
             est_weights_mib=weights_mib,
@@ -240,19 +287,11 @@ def plan_model_runtime(
     # Full VRAM fits! Pick the largest comfortable context window.
     if ctx_override is not None:
         chosen_ctx = min(ctx_override, model_max_ctx)
+        est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
     else:
-        chosen_ctx = 8192
-        for candidate in _CTX_LADDER:
-            if candidate > model_max_ctx:
-                continue
-            needed_kv = (candidate / 1024.0) * kv_per_1k
-            if needed_kv <= remaining_for_kv:
-                chosen_ctx = candidate
-                break
-        # Keep default context sensible and fast (cap auto-picked ctx at 65536 unless overridden)
-        chosen_ctx = min(chosen_ctx, 65536)
+        auto_ctx, est_kv = _best_ctx_for_budget(model, effective_kv, remaining_for_kv, model_max_ctx)
+        chosen_ctx = auto_ctx or 8192
 
-    est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
     est_total = weights_mib + compute_overhead_mib + est_kv
 
     fit_status: FitStatus = "full_vram"
@@ -274,7 +313,7 @@ def plan_model_runtime(
         fit=fit_status,
         ngl="all",
         ctx_size=chosen_ctx,
-        kv_type=kv_type,
+        kv_type=effective_kv,
         use_mtp=use_mtp,
         cpu_threads=None,
         est_weights_mib=weights_mib,

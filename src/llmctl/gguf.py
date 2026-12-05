@@ -78,6 +78,7 @@ class ModelInfo:
     key_length: int = 0
     value_length: int = 0
     expert_count: int = 0
+    is_hybrid_attention: bool = False
     has_mtp: bool = False
     mtp_source: str = ""
     parse_error: str | None = None
@@ -259,11 +260,14 @@ def inspect_gguf(path: Path, total_size_bytes: int | None = None, shard_count: i
                 nonzero_kv = [int(x) for x in kv_raw if x]
                 info.kv_layer_count = len(nonzero_kv)
                 info.head_count_kv = max(nonzero_kv) if nonzero_kv else 0
+                if info.block_count > 0 and 0 < info.kv_layer_count < info.block_count:
+                    info.is_hybrid_attention = True
             else:
                 info.head_count_kv = int(kv_raw or 0)
                 full_attn_interval = int(_get_arch("full_attention_interval", 0) or 0)
                 if full_attn_interval > 1 and info.block_count > 0:
                     info.kv_layer_count = max(1, info.block_count // full_attn_interval)
+                    info.is_hybrid_attention = True
                 else:
                     info.kv_layer_count = info.block_count
 

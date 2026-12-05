@@ -40,6 +40,23 @@ def detect_physical_cores() -> int:
     return max(1, (os.cpu_count() or 2) // 2)
 
 
+def detect_cache_ram_mib() -> int:
+    """Auto-size llama-server --cache-ram from total system RAM (~50%, 4..32 GiB)."""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    total_mib = kb // 1024
+                    # Use ~50% of system RAM, snapped to 4 GiB increments, capped at 32 GiB
+                    target = int(total_mib * 0.50)
+                    snapped = (target // 4096) * 4096
+                    return max(4096, min(32768, snapped if snapped >= 4096 else 4096))
+    except (OSError, ValueError):
+        pass
+    return 8192
+
+
 @dataclass
 class AppConfig:
     models_dir: str = str(Path.home() / "llm")
@@ -49,12 +66,13 @@ class AppConfig:
     api_key: str = "sk-tailnet-local"
     default_expose: str = "local"  # local | tailscale | tailscale-bind | lan
     idle_unload_seconds: int = 1800
-    kv_cache_type: str = "q8_0"
+    kv_cache_type: str = "auto"  # auto | q8_0 | q4_0 | f16 | bf16
+    cache_ram_mib: int = field(default_factory=detect_cache_ram_mib)
     batch_size: int = 2048
     ubatch_size: int = 512
     parallel: int = 1
     cache_reuse: int = 256
-    spec_draft_n_max: int = 3
+    spec_draft_n_max: int = 4
     spec_draft_p_min: float = 0.8
     vram_safety_margin_mib: int = 1024
     cpu_threads: int = field(default_factory=detect_physical_cores)
