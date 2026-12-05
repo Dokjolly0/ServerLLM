@@ -101,15 +101,17 @@ class LiveThroughputTracker:
         inst_gen = 0.0
         inst_prompt = 0.0
         if dt > 0.05:
-            # Prefer mid-request /slots delta when actively generating on same task
+            # Prefer mid-request /slots delta when actively generating on same task.
+            # Only fall back to /metrics predicted counter if previous tick already recorded it
+            # (avoids bogus spikes when attaching mid-session or when a batch finishes).
             if busy > 0 and slot_task == self._prev_slot_task and slot_decoded > self._prev_slot_decoded:
                 inst_gen = (slot_decoded - self._prev_slot_decoded) / dt
-            elif pred_total > self._prev_metric_predicted:
+            elif busy > 0 and self._prev_metric_predicted > 0 and pred_total > self._prev_metric_predicted:
                 inst_gen = (pred_total - self._prev_metric_predicted) / dt
 
             if busy > 0 and slot_task == self._prev_slot_task and slot_prompt_proc > self._prev_slot_prompt:
                 inst_prompt = (slot_prompt_proc - self._prev_slot_prompt) / dt
-            elif prompt_total > self._prev_metric_prompt:
+            elif busy > 0 and self._prev_metric_prompt > 0 and prompt_total > self._prev_metric_prompt:
                 inst_prompt = (prompt_total - self._prev_metric_prompt) / dt
 
         # Smooth slightly while generating; decay quickly to 0 when idle
@@ -349,7 +351,13 @@ def run_watch_dashboard(
         logs = tail_log(log_path, lines=log_lines)
         return build_watch_renderable(state, gpu, metrics, tracker, logs, alive, ram=ram)
 
-    with Live(_snapshot(), console=console, refresh_per_second=max(1, int(round(1.0 / max(0.1, interval)))), screen=False) as live:
+    use_alt_screen = max_ticks is None
+    with Live(
+        _snapshot(),
+        console=console,
+        refresh_per_second=max(1, int(round(1.0 / max(0.1, interval)))),
+        screen=use_alt_screen,
+    ) as live:
         try:
             while True:
                 ticks += 1
