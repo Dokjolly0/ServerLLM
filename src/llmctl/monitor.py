@@ -44,26 +44,31 @@ class LiveThroughputTracker:
     _prev_time: float | None = None
     _prev_slot_task: int | None = None
     _prev_slot_decoded: int = 0
+    _prev_slot_prompt: int = 0
     _prev_metric_predicted: float = 0.0
     _prev_metric_prompt: float = 0.0
     live_gen_tps: float = 0.0
     live_prompt_tps: float = 0.0
     peak_gen_tps: float = 0.0
     is_generating: bool = False
+    is_prefilling: bool = False
     active_decoded: int = 0
     active_prompt_tokens: int = 0
+    active_prompt_total: int = 0
     active_ctx_max: int = 0
     active_slot_count: int = 0
     busy_slot_count: int = 0
+    deferred_requests: int = 0
 
     def update(self, slots: Any, metrics: dict[str, float], now: float | None = None) -> None:
         t = time.monotonic() if now is None else now
         dt = (t - self._prev_time) if self._prev_time is not None else 0.0
 
-        # Inspect /slots for instantaneous mid-generation token count
+        # Inspect /slots for instantaneous mid-generation and mid-prefill counts
         busy = 0
         slot_decoded = 0
-        slot_prompt = 0
+        slot_prompt_proc = 0
+        slot_prompt_total = 0
         slot_ctx = 0
         slot_task: int | None = None
 
@@ -76,14 +81,18 @@ class LiveThroughputTracker:
                 if s.get("is_processing"):
                     busy += 1
                     slot_task = s.get("id_task")
-                    slot_prompt += int(s.get("n_prompt_tokens_processed") or s.get("n_prompt_tokens") or 0)
+                    slot_prompt_proc += int(s.get("n_prompt_tokens_processed") or 0)
+                    slot_prompt_total += int(s.get("n_prompt_tokens") or 0)
                     nt = s.get("next_token")
                     if isinstance(nt, list) and nt and isinstance(nt[0], dict):
                         slot_decoded += int(nt[0].get("n_decoded") or 0)
         self.busy_slot_count = busy
+        self.deferred_requests = int(metrics.get("llamacpp:requests_deferred", 0.0))
         self.is_generating = busy > 0 or (metrics.get("llamacpp:requests_processing", 0.0) > 0)
+        self.is_prefilling = busy > 0 and slot_decoded == 0 and slot_prompt_total > 0
         self.active_decoded = slot_decoded
-        self.active_prompt_tokens = slot_prompt
+        self.active_prompt_tokens = slot_prompt_proc or slot_prompt_total
+        self.active_prompt_total = slot_prompt_total
         self.active_ctx_max = slot_ctx
 
         pred_total = metrics.get("llamacpp:tokens_predicted_total", 0.0)
@@ -98,25 +107,30 @@ class LiveThroughputTracker:
             elif pred_total > self._prev_metric_predicted:
                 inst_gen = (pred_total - self._prev_metric_predicted) / dt
 
-            if prompt_total > self._prev_metric_prompt:
+            if busy > 0 and slot_task == self._prev_slot_task and slot_prompt_proc > self._prev_slot_prompt:
+                inst_prompt = (slot_prompt_proc - self._prev_slot_prompt) / dt
+            elif prompt_total > self._prev_metric_prompt:
                 inst_prompt = (prompt_total - self._prev_metric_prompt) / dt
 
         # Smooth slightly while generating; decay quickly to 0 when idle
         if inst_gen > 0:
             self.live_gen_tps = inst_gen if self.live_gen_tps <= 0.1 else (0.65 * inst_gen + 0.35 * self.live_gen_tps)
             self.peak_gen_tps = max(self.peak_gen_tps, self.live_gen_tps)
-        elif not self.is_generating:
+        elif not self.is_generating or self.is_prefilling:
             self.live_gen_tps = 0.0
 
         if inst_prompt > 0:
-            self.live_prompt_tps = inst_prompt
-        elif not self.is_generating:
+            self.live_prompt_tps = (
+                inst_prompt if self.live_prompt_tps <= 0.1 else (0.65 * inst_prompt + 0.35 * self.live_prompt_tps)
+            )
+        elif not self.is_prefilling:
             self.live_prompt_tps = 0.0
 
         self.history.append(self.live_gen_tps)
         self._prev_time = t
         self._prev_slot_task = slot_task if busy > 0 else None
         self._prev_slot_decoded = slot_decoded if busy > 0 else 0
+        self._prev_slot_prompt = slot_prompt_proc if busy > 0 else 0
         self._prev_metric_predicted = pred_total
         self._prev_metric_prompt = prompt_total
 
@@ -160,7 +174,12 @@ def build_watch_renderable(
 ) -> Group:
     # Top status bar
     status_badge = "[bold green]ONLINE[/bold green]" if alive else "[bold red]OFFLINE[/bold red]"
-    gen_badge = "[bold black on green] GENERATING [/bold black on green]" if tracker.is_generating else "[dim] IDLE [/dim]"
+    if tracker.is_prefilling:
+        gen_badge = "[bold black on cyan] PREFILLING [/bold black on cyan]"
+    elif tracker.is_generating:
+        gen_badge = "[bold black on green] GENERATING [/bold black on green]"
+    else:
+        gen_badge = "[dim] IDLE [/dim]"
     endpoint = state.tailscale_url or f"http://{state.host}:{state.port}"
 
     header = Text.from_markup(
@@ -175,10 +194,21 @@ def build_watch_renderable(
     grid.add_column(ratio=1)
 
     # Left panel: Throughput & Tokens
+    tot_gen_f = metrics.get("llamacpp:tokens_predicted_total", 0.0)
+    tot_gen_sec = metrics.get("llamacpp:tokens_predicted_seconds_total", 0.0)
+    tot_prompt_f = metrics.get("llamacpp:prompt_tokens_total", 0.0)
+    tot_prompt_sec = metrics.get("llamacpp:prompt_seconds_total", 0.0)
+
     avg_gen = metrics.get("llamacpp:predicted_tokens_seconds", 0.0)
+    if avg_gen <= 0.0 and tot_gen_sec > 0.0:
+        avg_gen = tot_gen_f / tot_gen_sec
+
     avg_prompt = metrics.get("llamacpp:prompt_tokens_seconds", 0.0)
-    tot_gen = int(metrics.get("llamacpp:tokens_predicted_total", 0.0))
-    tot_prompt = int(metrics.get("llamacpp:prompt_tokens_total", 0.0))
+    if avg_prompt <= 0.0 and tot_prompt_sec > 0.0:
+        avg_prompt = tot_prompt_f / tot_prompt_sec
+
+    tot_gen = int(tot_gen_f)
+    tot_prompt = int(tot_prompt_f)
     tot_cached = int(metrics.get("llamacpp:prompt_tokens_cached_total", 0.0))
     draft_tot = metrics.get("llamacpp:spec_decode_num_draft_tokens_total", 0.0)
     draft_acc = metrics.get("llamacpp:spec_decode_num_accepted_tokens_total", 0.0)
@@ -186,25 +216,33 @@ def build_watch_renderable(
 
     spark = render_sparkline(list(tracker.history), width=26)
     live_color = "bold green" if tracker.live_gen_tps > 0 else "dim"
+    prompt_display = tracker.live_prompt_tps if tracker.live_prompt_tps > 0 else avg_prompt
+    prompt_tag = "live" if tracker.live_prompt_tps > 0 else "media"
 
     tp_lines = [
         f"[bold]Live Gen:[/bold]    [{live_color}]{tracker.live_gen_tps:6.1f} tok/s[/{live_color}]  [green]{spark}[/green]",
         f"[bold]Media Gen:[/bold]   [cyan]{avg_gen:6.1f} tok/s[/cyan]   [dim]Picco: {tracker.peak_gen_tps:.1f} tok/s[/dim]",
-        f"[bold]Prompt:[/bold]      [cyan]{avg_prompt:6.1f} tok/s[/cyan]   [dim]Cache hit: {tot_cached:,} tok[/dim]",
+        f"[bold]Prompt:[/bold]      [cyan]{prompt_display:6.1f} tok/s[/cyan] [dim]({prompt_tag})  Cache: {tot_cached:,}[/dim]",
         f"[bold]Totale Tok:[/bold]  Gen [bold]{tot_gen:,}[/bold]  |  Prompt [bold]{tot_prompt:,}[/bold]",
     ]
     if mtp_pct is not None:
-        tp_lines.append(f"[bold]MTP Accept:[/bold]  [bold green]{mtp_pct:5.1f}%[/bold green] [dim]({int(draft_acc)}/{int(draft_tot)} draft)[/dim]")
+        tp_lines.append(f"[bold]MTP Accept:[/bold]  [bold green]{mtp_pct:5.1f}%[/bold green] [dim]({int(draft_acc):,}/{int(draft_tot):,} draft)[/dim]")
     else:
         tp_lines.append("[bold]MTP Accept:[/bold]  [dim]in attesa di richieste...[/dim]")
 
-    if tracker.is_generating:
+    queue_badge = f"  [bold yellow]Coda: {tracker.deferred_requests}[/bold yellow]" if tracker.deferred_requests > 0 else ""
+    if tracker.is_prefilling:
+        tp_lines.append(
+            f"[bold]Slot Attivi:[/bold] [bold cyan]{tracker.busy_slot_count}/{max(1, tracker.active_slot_count)}[/bold cyan] "
+            f"[dim](prefill {tracker.active_prompt_tokens:,}/{tracker.active_prompt_total:,} tok)[/dim]{queue_badge}"
+        )
+    elif tracker.is_generating:
         tp_lines.append(
             f"[bold]Slot Attivi:[/bold] [bold green]{tracker.busy_slot_count}/{max(1, tracker.active_slot_count)}[/bold green] "
-            f"[dim](+{tracker.active_decoded} tok generati, ctx {tracker.active_prompt_tokens + tracker.active_decoded:,}/{tracker.active_ctx_max:,})[/dim]"
+            f"[dim](+{tracker.active_decoded} tok, ctx {tracker.active_prompt_tokens + tracker.active_decoded:,}/{tracker.active_ctx_max:,})[/dim]{queue_badge}"
         )
     else:
-        tp_lines.append(f"[bold]Slot Attivi:[/bold] 0/{max(1, tracker.active_slot_count)} [dim](pronto)[/dim]")
+        tp_lines.append(f"[bold]Slot Attivi:[/bold] 0/{max(1, tracker.active_slot_count)} [dim](pronto)[/dim]{queue_badge}")
 
     tp_panel = Panel("\n".join(tp_lines), title="[bold cyan]Throughput & Token Real-Time[/bold cyan]", box=box.ROUNDED)
 
