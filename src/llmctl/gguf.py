@@ -107,6 +107,7 @@ class ModelInfo:
     size_bytes: int
     shard_count: int = 1
     mmproj_path: Path | None = None
+    mtp_draft_path: Path | None = None
     architecture: str = "unknown"
     name: str = ""
     quantization: str = "unknown"
@@ -310,6 +311,7 @@ def inspect_gguf(
     total_size_bytes: int | None = None,
     shard_count: int = 1,
     mmproj_path: Path | None = None,
+    mtp_draft_path: Path | None = None,
     extra_shards: list[Path] | None = None,
 ) -> ModelInfo:
     """Read GGUF header metadata and tensor names without loading weights."""
@@ -325,8 +327,12 @@ def inspect_gguf(
         size_bytes=size_bytes,
         shard_count=shard_count,
         mmproj_path=mmproj_path,
+        mtp_draft_path=mtp_draft_path,
         quantization=_guess_quant_from_filename(path.name),
     )
+    if mtp_draft_path is not None:
+        info.has_mtp = True
+        info.mtp_source = f"sidecar:{mtp_draft_path.name}"
 
     try:
         with open(path, "rb") as fh:
@@ -452,12 +458,16 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
                 if sub.is_file() and sub.suffix.lower() == ".gguf":
                     candidates.append(sub)
 
-    # Group mmproj files by directory
+    # Group mmproj and mtp sidecar files by directory
     mmproj_by_dir: dict[Path, Path] = {}
+    mtp_by_dir: dict[Path, Path] = {}
     llm_files: list[Path] = []
     for f in candidates:
-        if f.name.lower().startswith("mmproj"):
+        low = f.name.lower()
+        if low.startswith("mmproj"):
             mmproj_by_dir.setdefault(f.parent, f)
+        elif low.startswith("mtp-") or low.startswith("mtp_"):
+            mtp_by_dir.setdefault(f.parent, f)
         else:
             llm_files.append(f)
 
@@ -475,7 +485,8 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
     models: list[ModelInfo] = []
     for f in standalone:
         mmproj = mmproj_by_dir.get(f.parent) if f.parent != models_dir else None
-        models.append(inspect_gguf(f, mmproj_path=mmproj))
+        mtp_sidecar = mtp_by_dir.get(f.parent) if f.parent != models_dir else None
+        models.append(inspect_gguf(f, mmproj_path=mmproj, mtp_draft_path=mtp_sidecar))
 
     for (parent, _base), items in sorted(shard_groups.items()):
         items.sort(key=lambda x: x[0])
@@ -483,12 +494,14 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
         other_paths = [p for _, p in items[1:]]
         total_size = sum(p.stat().st_size for _, p in items)
         mmproj = mmproj_by_dir.get(parent) if parent != models_dir else None
+        mtp_sidecar = mtp_by_dir.get(parent) if parent != models_dir else None
         models.append(
             inspect_gguf(
                 first_path,
                 total_size_bytes=total_size,
                 shard_count=len(items),
                 mmproj_path=mmproj,
+                mtp_draft_path=mtp_sidecar,
                 extra_shards=other_paths,
             )
         )

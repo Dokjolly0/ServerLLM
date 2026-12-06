@@ -79,6 +79,8 @@ def render_presets_ini(
         if plan.cpu_threads is not None:
             lines.append(f"threads = {plan.cpu_threads}")
         if plan.use_mtp:
+            if model.mtp_draft_path is not None:
+                lines.append(f"spec-draft-model = {model.mtp_draft_path}")
             lines.append("spec-type = draft-mtp")
             lines.append(f"spec-draft-n-max = {cfg.spec_draft_n_max}")
             lines.append(f"spec-draft-p-min = {cfg.spec_draft_p_min}")
@@ -144,6 +146,8 @@ def build_single_model_cmd(
     if plan.cpu_threads is not None:
         cmd.extend(["--threads", str(plan.cpu_threads)])
     if plan.use_mtp:
+        if plan.model.mtp_draft_path is not None:
+            cmd.extend(["--spec-draft-model", str(plan.model.mtp_draft_path)])
         cmd.extend([
             "--spec-type", "draft-mtp",
             "--spec-draft-n-max", str(cfg.spec_draft_n_max),

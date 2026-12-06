@@ -240,6 +240,8 @@ def plan_model_runtime(
     weights_mib = int(round(model.vram_weights_mib if use_lazy_ssd else model.size_mib))
     if model.mmproj_path is not None and model.mmproj_path.exists():
         weights_mib += int(round(model.mmproj_path.stat().st_size / (1024**2)))
+    if enable_mtp and model.mtp_draft_path is not None and model.mtp_draft_path.exists():
+        weights_mib += int(round(model.mtp_draft_path.stat().st_size / (1024**2)))
 
     use_mtp = bool(enable_mtp and model.has_mtp)
     # Peak CUDA compute graph + activation workspace + DeltaNet/MTP buffers
