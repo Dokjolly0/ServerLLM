@@ -249,11 +249,19 @@ def plan_model_runtime(
         weights_mib += int(round(model.mtp_draft_path.stat().st_size / (1024**2)))
 
     use_mtp = bool(enable_mtp and model.has_mtp)
-    # Peak CUDA compute graph + activation workspace + DeltaNet/MTP buffers
-    compute_overhead_mib = 900 + (300 if use_mtp else 0)
+    # Sparse MoE (e.g. 3B active) needs a smaller compute scratchpad than 27B+ dense models
+    if model.is_moe:
+        compute_overhead_mib = 550 + (200 if use_mtp else 0)
+    else:
+        compute_overhead_mib = 900 + (300 if use_mtp else 0)
 
     model_max_ctx = model.context_length if model.context_length > 0 else 131072
     remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
+    # For tight-fitting full-VRAM models (e.g. 19.1 GiB MoE on 24 GiB 4090 with KDE),
+    # allow borrowing up to half the safety margin since llama-server --fit on guards OOM.
+    if remaining_for_kv < 512 and (budget_mib + safety_margin_mib // 2 - weights_mib - compute_overhead_mib) >= 512:
+        budget_mib += safety_margin_mib // 2
+        remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
 
     # Resolve "auto" KV cache quantization: prefer q8_0 if >= 98304 fits, else upgrade ctx with q4_0
     effective_kv = kv_type.lower()
