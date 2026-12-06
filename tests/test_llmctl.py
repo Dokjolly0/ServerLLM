@@ -340,8 +340,36 @@ def test_root_mmproj_matching_and_vision_toggle(tmp_path: Path) -> None:
     p_off = plan_model_runtime(found[0], gpu, enable_vision=False)
     assert p_on.use_vision is True
     assert p_off.use_vision is False
-    assert "--mmproj" in build_single_model_cmd(cfg, p_on, host="127.0.0.1", port=8080, api_key="sk")
+    cmd_on = build_single_model_cmd(cfg, p_on, host="127.0.0.1", port=8080, api_key="sk")
+    assert "--mmproj" in cmd_on
     assert "--mmproj" not in build_single_model_cmd(cfg, p_off, host="127.0.0.1", port=8080, api_key="sk")
+
+    # Tight VRAM model with 850 MiB mmproj should automatically offload mmproj to CPU (--no-mmproj-offload)
+    tight_model = ModelInfo(
+        model_id="Qwen4-35B-A3B-UD-IQ4_XS",
+        path=tmp_path / "q4.gguf",
+        size_bytes=int(29.8 * 1024**3),
+        lazy_tensor_bytes=int(10.7 * 1024**3),
+        has_ple=True,
+        mmproj_path=mm,
+        block_count=41,
+        kv_layer_count=10,
+        head_count_kv=2,
+        key_length=256,
+        expert_count=256,
+        has_mtp=True,
+    )
+    # Create ~860 MiB sparse file for realistic mmproj size check
+    mm_big = tmp_path / "mmproj-big.gguf"
+    with open(mm_big, "wb") as fh:
+        fh.truncate(860 * 1024 * 1024)
+    tight_model.mmproj_path = mm_big
+    p_tight = plan_model_runtime(tight_model, _mock_rtx_4090(used_mib=3000), enable_vision=True)
+    assert p_tight.use_vision is True
+    assert p_tight.vision_on_cpu is True
+    assert p_tight.fit in ("full_vram", "tight_vram")
+    cmd_tight = build_single_model_cmd(cfg, p_tight, host="127.0.0.1", port=8080, api_key="sk")
+    assert "--mmproj" in cmd_tight and "--no-mmproj-offload" in cmd_tight
 
 
 

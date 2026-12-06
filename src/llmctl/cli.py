@@ -277,7 +277,7 @@ def models(
         if m.has_ple:
             tags.append("SSD")
         if plan.use_vision:
-            tags.append("Vis")
+            tags.append("Vis-CPU" if plan.vision_on_cpu else "Vis")
         arch_str = f"{m.architecture} ({','.join(tags)})" if tags else m.architecture
         peso_str = (
             f"{m.vram_weights_gib:.1f}G+{m.lazy_size_gib:.1f}G"
@@ -505,7 +505,7 @@ def start(
             _print_gpu_banner(gpu)
         extras: list[str] = []
         if plan.use_vision:
-            extras.append("vision=[bold green]ON[/bold green]")
+            extras.append("vision=[bold green]CPU[/bold green]" if plan.vision_on_cpu else "vision=[bold green]GPU[/bold green]")
         if plan.use_lazy_ssd:
             extras.append("lazy-ssd=[bold green]ON[/bold green]")
         if plan.moe_cache_mib > 0:

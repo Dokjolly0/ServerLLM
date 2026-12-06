@@ -79,6 +79,8 @@ def render_presets_ini(
             lines.append(f"cache-reuse = {cfg.cache_reuse}")
         if plan.use_vision and model.mmproj_path is not None:
             lines.append(f"mmproj = {model.mmproj_path}")
+            if plan.vision_on_cpu:
+                lines.append("no-mmproj-offload = true")
         if plan.cpu_threads is not None:
             lines.append(f"threads = {plan.cpu_threads}")
         if plan.use_mtp:
@@ -146,6 +148,8 @@ def build_single_model_cmd(
         cmd.extend(["--cache-reuse", str(cfg.cache_reuse)])
     if plan.use_vision and plan.model.mmproj_path is not None:
         cmd.extend(["--mmproj", str(plan.model.mmproj_path)])
+        if plan.vision_on_cpu:
+            cmd.append("--no-mmproj-offload")
     if plan.cpu_threads is not None:
         cmd.extend(["--threads", str(plan.cpu_threads)])
     if plan.use_mtp:

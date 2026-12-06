@@ -75,6 +75,7 @@ class RuntimePlan:
     est_total_vram_mib: int
     available_vram_mib: int
     use_vision: bool = False
+    vision_on_cpu: bool = False
     use_lazy_ssd: bool = False
     override_tensors: list[str] = field(default_factory=list)
     moe_cache_mib: int = 0
@@ -240,28 +241,52 @@ def plan_model_runtime(
             notes.append("SSD/RAM Lazy Streaming attivo (--load-mode mmap --lazy-mode on, per_layer_token_embd=CPU).")
 
     use_vision = bool(enable_vision and model.mmproj_path is not None and model.mmproj_path.exists())
-    weights_mib = int(round(model.vram_weights_mib if use_lazy_ssd else model.size_mib))
-    if use_vision and model.mmproj_path is not None:
-        mm_mib = int(round(model.mmproj_path.stat().st_size / (1024**2)))
-        weights_mib += mm_mib
-        notes.append(f"Vision (mmproj) attivo: {model.mmproj_path.name} (+{mm_mib / 1024:.2f} GiB VRAM).")
-    if enable_mtp and model.mtp_draft_path is not None and model.mtp_draft_path.exists():
-        weights_mib += int(round(model.mtp_draft_path.stat().st_size / (1024**2)))
+    vision_on_cpu = False
+    base_weights_mib = int(round(model.vram_weights_mib if use_lazy_ssd else model.size_mib))
+    mm_mib = (
+        int(round(model.mmproj_path.stat().st_size / (1024**2)))
+        if (use_vision and model.mmproj_path is not None)
+        else 0
+    )
+    mtp_sidecar_mib = (
+        int(round(model.mtp_draft_path.stat().st_size / (1024**2)))
+        if (enable_mtp and model.mtp_draft_path is not None and model.mtp_draft_path.exists())
+        else 0
+    )
 
     use_mtp = bool(enable_mtp and model.has_mtp)
-    # Sparse MoE (e.g. 3B active) needs a smaller compute scratchpad than 27B+ dense models
+    # Peak CUDA compute graph + activation workspace + MTP draft context KV (~224-450 MiB)
     if model.is_moe:
-        compute_overhead_mib = 550 + (200 if use_mtp else 0)
+        compute_overhead_mib = 550 + (450 if use_mtp else 0)
     else:
-        compute_overhead_mib = 900 + (300 if use_mtp else 0)
+        compute_overhead_mib = 900 + (350 if use_mtp else 0)
+
+    # Decide whether to keep mmproj in GPU VRAM or offload it to CPU/RAM (--no-mmproj-offload).
+    # Keeping mmproj on CPU costs 0 VRAM and only runs briefly when an image is sent!
+    weights_mib = base_weights_mib + mtp_sidecar_mib
+    if use_vision and mm_mib > 0:
+        headroom_with_mm = budget_mib - (weights_mib + mm_mib) - compute_overhead_mib
+        kv_96k_q4 = int(round((98304 / 1024.0) * estimate_kv_mib_per_1k_tokens(model, "q4_0")))
+        if headroom_with_mm >= kv_96k_q4:
+            weights_mib += mm_mib
+            notes.append(f"Vision (mmproj) in VRAM: {model.mmproj_path.name} (+{mm_mib / 1024:.2f} GiB).")
+        else:
+            vision_on_cpu = True
+            notes.append(
+                f"Vision (mmproj) su CPU/RAM (--no-mmproj-offload, 0 VRAM): preserva {mm_mib / 1024:.2f} GiB per contesto e Full VRAM."
+            )
 
     model_max_ctx = model.context_length if model.context_length > 0 else 131072
     remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
     # For tight-fitting full-VRAM models (e.g. 19.1 GiB MoE on 24 GiB 4090 with KDE),
-    # allow borrowing up to half the safety margin since llama-server --fit on guards OOM.
-    if remaining_for_kv < 512 and (budget_mib + safety_margin_mib // 2 - weights_mib - compute_overhead_mib) >= 512:
-        budget_mib += safety_margin_mib // 2
+    # allow borrowing up to half the safety margin (leaving >= 512 MiB free) while using
+    # ngl="auto" so llama-server's --fit on remains active as an OOM safety net.
+    borrowed_margin = False
+    borrow = max(0, safety_margin_mib - 512)
+    if remaining_for_kv < 256 and (budget_mib + borrow - weights_mib - compute_overhead_mib) >= 256:
+        budget_mib += borrow
         remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
+        borrowed_margin = True
 
     # Resolve "auto" KV cache quantization: prefer q8_0 if >= 98304 fits, else upgrade ctx with q4_0
     effective_kv = kv_type.lower()
@@ -291,7 +316,13 @@ def plan_model_runtime(
 
     if remaining_for_kv < min_full_vram_kv:
         # Model exceeds free VRAM -> Hybrid GPU+CPU offload with llama.cpp --fit on
-        chosen_ctx = ctx_override if ctx_override else min(16384, model_max_ctx)
+        if model.is_moe and estimate_kv_mib_per_1k_tokens(model, "q4_0") <= 15.0:
+            if kv_type.lower() == "auto":
+                effective_kv = "q4_0"
+                kv_per_1k = estimate_kv_mib_per_1k_tokens(model, effective_kv)
+            chosen_ctx = ctx_override if ctx_override else min(65536, model_max_ctx)
+        else:
+            chosen_ctx = ctx_override if ctx_override else min(16384, model_max_ctx)
         est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
         moe_cache = 2048 if model.is_moe else 0
         if model.is_moe:
@@ -319,6 +350,7 @@ def plan_model_runtime(
             est_total_vram_mib=weights_mib + compute_overhead_mib + est_kv,
             available_vram_mib=budget_mib,
             use_vision=use_vision,
+            vision_on_cpu=vision_on_cpu,
             use_lazy_ssd=use_lazy_ssd,
             override_tensors=override_tensors,
             moe_cache_mib=moe_cache,
@@ -336,13 +368,13 @@ def plan_model_runtime(
     est_total = weights_mib + compute_overhead_mib + est_kv
 
     fit_status: FitStatus = "full_vram"
-    if est_total > budget_mib or chosen_ctx <= 24576:
+    if borrowed_margin or est_total > budget_mib or chosen_ctx <= 24576:
         if est_total > budget_mib:
             fit_status = "tight_vram"
             notes.append(
                 f"Contesto richiesto ({chosen_ctx}) stretto per la VRAM libera attuale; --fit on proteggerà da OOM."
             )
-        elif remaining_for_kv < 3500:
+        elif borrowed_margin or remaining_for_kv < 3500:
             fit_status = "tight_vram"
             notes.append("Margine VRAM ridotto con desktop KDE attivo: evita app GPU pesanti in parallelo.")
 
@@ -352,7 +384,7 @@ def plan_model_runtime(
     return RuntimePlan(
         model=model,
         fit=fit_status,
-        ngl="all",
+        ngl="auto" if fit_status == "tight_vram" else "all",
         ctx_size=chosen_ctx,
         kv_type=effective_kv,
         use_mtp=use_mtp,
@@ -362,6 +394,7 @@ def plan_model_runtime(
         est_total_vram_mib=est_total,
         available_vram_mib=budget_mib,
         use_vision=use_vision,
+        vision_on_cpu=vision_on_cpu,
         use_lazy_ssd=use_lazy_ssd,
         override_tensors=override_tensors,
         moe_cache_mib=0,
