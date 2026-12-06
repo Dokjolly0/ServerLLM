@@ -1033,7 +1033,17 @@ def build_claude_env(
     env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
     if ctx_size and ctx_size > 0:
         env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(ctx_size)
-        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(min(16384, max(4096, ctx_size // 4)))
+        # Keep output reservation balanced so autocompact retains generous headroom
+        # above Claude Code's ~38K-40K system+tools baseline (while staying well above reasoning_budget=4096).
+        if ctx_size <= 32768:
+            max_out = 4096
+        elif ctx_size <= 65536:
+            max_out = 8192
+        elif ctx_size <= 98304:
+            max_out = 12288
+        else:
+            max_out = 16384
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_out)
     return env
 
 

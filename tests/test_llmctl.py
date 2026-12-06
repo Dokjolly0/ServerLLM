@@ -475,8 +475,13 @@ def test_build_claude_env_is_isolated() -> None:
     assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "Qwen4-35B-A3B-UD-IQ4_XS"
     assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "Qwen4-35B-A3B-UD-IQ4_XS"
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
-    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16384"
+    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8192"
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    # Verify tiered output caps across context sizes
+    env_96k = build_claude_env("http://127.0.0.1:8080", "Qwen4-35B-A3B-UD-IQ4_XS", "sk", ctx_size=98304, base_env=base)
+    assert env_96k["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "12288"
+    env_128k = build_claude_env("http://127.0.0.1:8080", "Qwen4-35B-A3B-UD-IQ4_XS", "sk", ctx_size=131072, base_env=base)
+    assert env_128k["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16384"
     # Original environment dict untouched
     assert base["ANTHROPIC_API_KEY"] == "sk-real-cloud-key"
 
