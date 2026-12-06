@@ -1253,7 +1253,25 @@ def run_opencode(
         ctx_size=detected_ctx,
     )
     extra_args = list(ctx.args)
-    cmd = [oc_bin or "opencode", "--model", f"llmctl/{target_model}", *extra_args]
+    # Detect OpenCode v2 (uses --standalone for isolated private server & config-driven default model)
+    is_v2 = True
+    if oc_bin:
+        try:
+            vres = subprocess.run([oc_bin, "--version"], capture_output=True, text=True, timeout=3, check=False)
+            ver_out = (vres.stdout or vres.stderr).strip()
+            if " 1." in ver_out or ver_out.startswith("1."):
+                is_v2 = False
+        except (subprocess.SubprocessError, OSError):
+            pass
+
+    if is_v2:
+        # In OpenCode v2, --standalone runs a private isolated server that reads OPENCODE_CONFIG_CONTENT
+        # and uses "model": "llmctl/<target_model>" from that config without touching the background service.
+        cmd = [oc_bin or "opencode", *extra_args]
+        if "--standalone" not in cmd and "--server" not in cmd:
+            cmd.append("--standalone")
+    else:
+        cmd = [oc_bin or "opencode", "--model", f"llmctl/{target_model}", *extra_args]
 
     ctx_note = f"  ctx={detected_ctx:,}" if detected_ctx else ""
     if dry_run:
