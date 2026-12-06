@@ -228,7 +228,11 @@ def models(
                     "model_id": p.model.model_id,
                     "path": str(p.model.path),
                     "size_gib": round(p.model.size_gib, 2),
+                    "vram_weights_gib": round(p.model.vram_weights_gib, 2),
+                    "lazy_ssd_gib": round(p.model.lazy_size_gib, 2),
                     "architecture": p.model.architecture,
+                    "is_moe": p.model.is_moe,
+                    "has_ple": p.model.has_ple,
                     "quantization": p.model.quantization,
                     "layers": p.model.block_count,
                     "max_ctx": p.model.context_length,
@@ -262,11 +266,23 @@ def models(
     for idx, plan in enumerate(plans, start=1):
         m = plan.model
         mtp_badge = "[bold green]SÌ[/bold green]" if m.has_mtp else "[dim]-[/dim]"
-        arch_str = f"{m.architecture} ({m.block_count}L)" if m.block_count else m.architecture
+        tags: list[str] = []
+        if m.block_count:
+            tags.append(f"{m.block_count}L")
+        if m.is_moe:
+            tags.append("MoE")
+        if m.has_ple:
+            tags.append("SSD")
+        arch_str = f"{m.architecture} ({','.join(tags)})" if tags else m.architecture
+        peso_str = (
+            f"{m.vram_weights_gib:.1f}G+{m.lazy_size_gib:.1f}G"
+            if m.has_ple and m.lazy_tensor_bytes > 0
+            else f"{m.size_gib:.1f} GiB"
+        )
         table.add_row(
             str(idx),
             m.model_id,
-            f"{m.size_gib:.1f} GiB",
+            peso_str,
             arch_str,
             m.quantization,
             mtp_badge,
@@ -477,12 +493,18 @@ def start(
         )
         if not interactive_used:
             _print_gpu_banner(gpu)
+        extras: list[str] = []
+        if plan.use_lazy_ssd:
+            extras.append("lazy-ssd=[bold green]ON[/bold green]")
+        if plan.moe_cache_mib > 0:
+            extras.append(f"moe-cache=[bold]{plan.moe_cache_mib}MiB[/bold]")
+        extra_str = ("  " + "  ".join(extras)) if extras else ""
         console.print(
             f"[bold]Piano:[/bold] [cyan]{plan.model.model_id}[/cyan]  "
             f"{_fit_badge(plan.fit)}  "
             f"ngl=[bold]{plan.ngl}[/bold]  ctx=[bold]{plan.ctx_size:,}[/bold]  "
             f"kv=[bold]{plan.kv_type}[/bold]  cache-ram=[bold]{effective_cache_ram // 1024}GiB[/bold]  "
-            f"mtp=[bold]{'ON' if plan.use_mtp else 'OFF'}[/bold]"
+            f"mtp=[bold]{'ON' if plan.use_mtp else 'OFF'}[/bold]{extra_str}"
         )
         for note in plan.notes:
             console.print(f"  [dim]• {note}[/dim]")

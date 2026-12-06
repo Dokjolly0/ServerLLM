@@ -65,6 +65,13 @@ def render_presets_ini(
         lines.append(f"ctx-size = {plan.ctx_size}")
         lines.append(f"cache-type-k = {plan.kv_type}")
         lines.append(f"cache-type-v = {plan.kv_type}")
+        if plan.use_lazy_ssd:
+            lines.append("load-mode = mmap")
+            lines.append("lazy-mode = on")
+        if plan.override_tensors:
+            lines.append(f"override-tensor = {','.join(plan.override_tensors)}")
+        if plan.moe_cache_mib > 0:
+            lines.append(f"moe-cache-mib = {plan.moe_cache_mib}")
         if not model.is_hybrid_attention and cfg.cache_reuse > 0:
             lines.append(f"cache-reuse = {cfg.cache_reuse}")
         if model.mmproj_path is not None:
@@ -124,6 +131,12 @@ def build_single_model_cmd(
     ]
     if n_par > 1:
         cmd.append("--kv-unified")
+    if plan.use_lazy_ssd:
+        cmd.extend(["--load-mode", "mmap", "--lazy-mode", "on"])
+    if plan.override_tensors:
+        cmd.extend(["--override-tensor", ",".join(plan.override_tensors)])
+    if plan.moe_cache_mib > 0:
+        cmd.extend(["--moe-cache-mib", str(plan.moe_cache_mib)])
     if not plan.model.is_hybrid_attention and cfg.cache_reuse > 0:
         cmd.extend(["--cache-reuse", str(cfg.cache_reuse)])
     if plan.model.mmproj_path is not None:

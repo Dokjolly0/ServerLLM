@@ -256,3 +256,73 @@ def test_sleep_inhibit_wrapper_and_systemd_unit(tmp_path: Path) -> None:
     assert "systemd-inhibit --what=sleep:idle" in unit
 
 
+def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
+    # Build synthetic Qwen4-35B-A3B GGUF header with a 18 GiB FP8 per_layer_token_embd.weight
+    # (1024 * 18_874_368 * 1 byte = 18 GiB) + 128 experts + MTP
+    ple_rows = 18 * 1024 * 1024  # 18,874,368 rows * 1024 cols * 1B (F8_E4M3=43) = 18 GiB
+    kvs = [
+        _pack_gguf_str("general.architecture") + struct.pack("<I", 8) + _pack_gguf_str("qwen4exp"),
+        _pack_gguf_str("qwen4exp.block_count") + struct.pack("<II", 4, 48),
+        _pack_gguf_str("qwen4exp.context_length") + struct.pack("<II", 4, 262144),
+        _pack_gguf_str("qwen4exp.attention.head_count") + struct.pack("<II", 4, 16),
+        _pack_gguf_str("qwen4exp.attention.head_count_kv") + struct.pack("<II", 4, 4),
+        _pack_gguf_str("qwen4exp.attention.key_length") + struct.pack("<II", 4, 128),
+        _pack_gguf_str("qwen4exp.full_attention_interval") + struct.pack("<II", 4, 4),
+        _pack_gguf_str("qwen4exp.expert_count") + struct.pack("<II", 4, 128),
+        _pack_gguf_str("qwen4exp.expert_used_count") + struct.pack("<II", 4, 8),
+        _pack_gguf_str("qwen4exp.nextn_predict_layers") + struct.pack("<II", 4, 1),
+    ]
+    tensors_spec = [
+        ("token_embd.weight", [2048, 151936], 12),
+        ("per_layer_token_embd.weight", [1024, ple_rows], 43),  # GGML_TYPE_F8_E4M3
+    ]
+    tensor_bytes = bytearray()
+    for tname, dims, gtype in tensors_spec:
+        tensor_bytes += _pack_gguf_str(tname)
+        tensor_bytes += struct.pack("<I", len(dims))
+        for d in dims:
+            tensor_bytes += struct.pack("<Q", d)
+        tensor_bytes += struct.pack("<IQ", gtype, 0)
+
+    p = tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf"
+    header = GGUF_MAGIC + struct.pack("<IQQ", 3, len(tensors_spec), len(kvs))
+    p.write_bytes(header + b"".join(kvs) + bytes(tensor_bytes))
+
+    # Simulate 36.0 GiB total on disk -> 18.0 GiB lazy PLE on SSD + 18.0 GiB resident MoE in VRAM
+    info = inspect_gguf(p, total_size_bytes=36 * 1024**3)
+    assert info.parse_error is None
+    assert info.architecture == "qwen4exp"
+    assert info.is_moe is True
+    assert info.is_hybrid_attention is True
+    assert info.has_ple is True
+    assert info.has_mtp is True
+    assert round(info.lazy_size_gib, 1) == 18.0
+    assert round(info.vram_weights_gib, 1) == 18.0
+
+    gpu = _mock_rtx_4090(used_mib=2200)  # 22.3 GiB free
+    plan_q4 = plan_model_runtime(info, gpu, kv_type="auto", cpu_threads=16)
+    assert plan_q4.fit in ("full_vram", "tight_vram")
+    assert plan_q4.ngl == "all"
+    assert plan_q4.use_lazy_ssd is True
+    assert plan_q4.override_tensors == ["per_layer_token_embd=CPU"]
+    assert plan_q4.use_mtp is True
+    assert plan_q4.ctx_size >= 65536
+
+    cfg = AppConfig(models_dir=str(tmp_path), llama_cpp_dir="/projects/ServerLLM/llama.cpp")
+    cmd = build_single_model_cmd(cfg, plan_q4, host="127.0.0.1", port=8080, api_key="sk")
+    assert "--load-mode" in cmd and "mmap" in cmd
+    assert "--lazy-mode" in cmd and "on" in cmd
+    assert "--override-tensor" in cmd and "per_layer_token_embd=CPU" in cmd
+    assert "--cache-reuse" not in cmd
+
+    # If resident weights exceed 24 GiB (e.g. Q6_K = 53 GiB total, 35 GiB resident), enable --moe-cache-mib
+    info_q6 = inspect_gguf(p, total_size_bytes=53 * 1024**3)
+    plan_q6 = plan_model_runtime(info_q6, gpu, kv_type="auto", cpu_threads=16)
+    assert plan_q6.fit == "hybrid"
+    assert plan_q6.use_lazy_ssd is True
+    assert plan_q6.moe_cache_mib == 2048
+    cmd_q6 = build_single_model_cmd(cfg, plan_q6, host="127.0.0.1", port=8080, api_key="sk")
+    assert "--moe-cache-mib" in cmd_q6 and "2048" in cmd_q6
+
+
+

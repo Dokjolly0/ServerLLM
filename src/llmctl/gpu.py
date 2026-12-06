@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from llmctl.gguf import ModelInfo
@@ -74,7 +74,10 @@ class RuntimePlan:
     est_kv_mib: int
     est_total_vram_mib: int
     available_vram_mib: int
-    notes: list[str]
+    use_lazy_ssd: bool = False
+    override_tensors: list[str] = field(default_factory=list)
+    moe_cache_mib: int = 0
+    notes: list[str] = field(default_factory=list)
 
 
 def _safe_int(val: str, default: int = 0) -> int:
@@ -222,7 +225,19 @@ def plan_model_runtime(
         # Fallback to RTX 4090 24 GiB estimate if nvidia-smi is absent
         budget_mib = 24564 - 2400
 
-    weights_mib = int(round(model.size_mib))
+    use_lazy_ssd = bool(model.has_ple)
+    override_tensors: list[str] = []
+    if use_lazy_ssd:
+        override_tensors.append("per_layer_token_embd=CPU")
+        if model.lazy_tensor_bytes > 0:
+            notes.append(
+                f"SSD/RAM Lazy Streaming attivo per PLE/Engram "
+                f"({model.lazy_size_gib:.1f} GiB su NVMe/page-cache, {model.vram_weights_gib:.1f} GiB in VRAM)."
+            )
+        else:
+            notes.append("SSD/RAM Lazy Streaming attivo (--load-mode mmap --lazy-mode on, per_layer_token_embd=CPU).")
+
+    weights_mib = int(round(model.vram_weights_mib if use_lazy_ssd else model.size_mib))
     if model.mmproj_path is not None and model.mmproj_path.exists():
         weights_mib += int(round(model.mmproj_path.stat().st_size / (1024**2)))
 
@@ -263,9 +278,16 @@ def plan_model_runtime(
         # Model exceeds free VRAM -> Hybrid GPU+CPU offload with llama.cpp --fit on
         chosen_ctx = ctx_override if ctx_override else min(16384, model_max_ctx)
         est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
-        notes.append(
-            f"Supera la VRAM libera ({budget_mib / 1024:.1f} GiB utili): uso offload ibrido GPU+CPU (--fit on, {cpu_threads} core fisici)."
-        )
+        moe_cache = 2048 if model.is_moe else 0
+        if model.is_moe:
+            notes.append(
+                f"MoE parzialmente in RAM ({budget_mib / 1024:.1f} GiB VRAM utili): "
+                f"attivi --fit on, --moe-cache-mib {moe_cache} e {cpu_threads} core fisici."
+            )
+        else:
+            notes.append(
+                f"Supera la VRAM libera ({budget_mib / 1024:.1f} GiB utili): uso offload ibrido GPU+CPU (--fit on, {cpu_threads} core fisici)."
+            )
         if use_mtp:
             notes.append("MTP disabilitato in modalità ibrida per evitare overhead sul bus PCIe.")
             use_mtp = False
@@ -281,6 +303,9 @@ def plan_model_runtime(
             est_kv_mib=est_kv,
             est_total_vram_mib=weights_mib + compute_overhead_mib + est_kv,
             available_vram_mib=budget_mib,
+            use_lazy_ssd=use_lazy_ssd,
+            override_tensors=override_tensors,
+            moe_cache_mib=moe_cache,
             notes=notes,
         )
 
@@ -320,5 +345,8 @@ def plan_model_runtime(
         est_kv_mib=est_kv,
         est_total_vram_mib=est_total,
         available_vram_mib=budget_mib,
+        use_lazy_ssd=use_lazy_ssd,
+        override_tensors=override_tensors,
+        moe_cache_mib=0,
         notes=notes,
     )

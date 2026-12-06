@@ -27,6 +27,46 @@ _SCALAR_FORMATS: dict[int, tuple[str, int]] = {
 _TYPE_STRING = 8
 _TYPE_ARRAY = 9
 
+# (block_size, type_size_bytes) for GGML tensor types (from ggml.h / ggml.c)
+_GGML_TYPE_INFO: dict[int, tuple[int, int]] = {
+    0: (1, 4),      # F32
+    1: (1, 2),      # F16
+    2: (32, 18),    # Q4_0
+    3: (32, 20),    # Q4_1
+    6: (32, 22),    # Q5_0
+    7: (32, 24),    # Q5_1
+    8: (32, 34),    # Q8_0
+    9: (32, 36),    # Q8_1
+    10: (256, 84),  # Q2_K
+    11: (256, 110), # Q3_K
+    12: (256, 144), # Q4_K
+    13: (256, 176), # Q5_K
+    14: (256, 210), # Q6_K
+    15: (256, 292), # Q8_K
+    16: (256, 66),  # IQ2_XXS
+    17: (256, 74),  # IQ2_XS
+    18: (256, 98),  # IQ3_XXS
+    19: (256, 50),  # IQ1_S
+    20: (32, 18),   # IQ4_NL
+    21: (256, 110), # IQ3_S
+    22: (256, 82),  # IQ2_S
+    23: (256, 136), # IQ4_XS
+    24: (1, 1),     # I8
+    25: (1, 2),     # I16
+    26: (1, 4),     # I32
+    27: (1, 8),     # I64
+    28: (1, 8),     # F64
+    29: (256, 56),  # IQ1_M
+    30: (1, 2),     # BF16
+    34: (256, 54),  # TQ1_0
+    35: (256, 66),  # TQ2_0
+    39: (32, 17),   # MXFP4
+    40: (64, 36),   # NVFP4
+    41: (128, 18),  # Q1_0
+    42: (128, 34),  # Q2_0
+    43: (1, 1),     # F8_E4M3
+}
+
 # Only keep metadata keys we care about so parsing stays tiny and fast.
 _INTERESTING_SUFFIXES = (
     "general.architecture",
@@ -36,11 +76,13 @@ _INTERESTING_SUFFIXES = (
     ".block_count",
     ".context_length",
     ".embedding_length",
+    ".embedding_length_per_layer",
     ".attention.head_count",
     ".attention.head_count_kv",
     ".attention.key_length",
     ".attention.value_length",
     ".full_attention_interval",
+    ".ssm.conv_kernel",
     ".nextn_predict_layers",
     ".mtp_num_hidden_layers",
     ".expert_count",
@@ -78,11 +120,18 @@ class ModelInfo:
     key_length: int = 0
     value_length: int = 0
     expert_count: int = 0
+    expert_used_count: int = 0
     is_hybrid_attention: bool = False
+    has_ple: bool = False
+    lazy_tensor_bytes: int = 0
     has_mtp: bool = False
     mtp_source: str = ""
     parse_error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def is_moe(self) -> bool:
+        return self.expert_count > 0
 
     @property
     def size_gib(self) -> float:
@@ -91,6 +140,20 @@ class ModelInfo:
     @property
     def size_mib(self) -> float:
         return self.size_bytes / (1024**2)
+
+    @property
+    def lazy_size_gib(self) -> float:
+        return self.lazy_tensor_bytes / (1024**3)
+
+    @property
+    def vram_weights_mib(self) -> float:
+        """Resident weight size in MiB after excluding lazy SSD/RAM tensors (e.g. PLE/Engram)."""
+        resident = max(0, self.size_bytes - self.lazy_tensor_bytes)
+        return resident / (1024**2)
+
+    @property
+    def vram_weights_gib(self) -> float:
+        return self.vram_weights_mib / 1024.0
 
     @property
     def effective_head_dim_k(self) -> int:
@@ -193,7 +256,62 @@ def _guess_quant_from_filename(name: str) -> str:
     return "unknown"
 
 
-def inspect_gguf(path: Path, total_size_bytes: int | None = None, shard_count: int = 1, mmproj_path: Path | None = None) -> ModelInfo:
+def _tensor_nbytes(dims: list[int], ggml_type: int) -> int:
+    if not dims:
+        return 0
+    block_size, type_size = _GGML_TYPE_INFO.get(ggml_type, (1, 1))
+    ne0 = dims[0]
+    row_bytes = ((ne0 + block_size - 1) // block_size) * type_size
+    other = 1
+    for d in dims[1:]:
+        other *= d
+    return row_bytes * other
+
+
+def _scan_shard_tensors(
+    path: Path,
+    info: ModelInfo,
+    mtp_block_prefix: str | None,
+) -> None:
+    """Scan only the tensor header table of a shard to accumulate lazy PLE sizes and MTP tensors."""
+    with open(path, "rb") as fh:
+        if _read_exact(fh, 4) != GGUF_MAGIC:
+            return
+        version = _read_u32(fh)
+        if version not in (2, 3):
+            return
+        tensor_count = _read_u64(fh)
+        kv_count = _read_u64(fh)
+        for _ in range(kv_count):
+            _skip_string(fh)
+            vtype = _read_u32(fh)
+            _skip_value(fh, vtype)
+        for _ in range(tensor_count):
+            tname = _read_string(fh)
+            n_dims = _read_u32(fh)
+            dims = [_read_u64(fh) for _ in range(n_dims)]
+            ggml_type = _read_u32(fh)
+            fh.seek(8, 1)  # offset
+            tl = tname.lower()
+            if "per_layer_token_embd" in tl and tl.endswith(".weight"):
+                info.has_ple = True
+                info.lazy_tensor_bytes += _tensor_nbytes(dims, ggml_type)
+            if not info.has_mtp:
+                if "mtp" in tl or "nextn" in tl:
+                    info.has_mtp = True
+                    info.mtp_source = f"tensor:{tname}"
+                elif mtp_block_prefix and tname.startswith(mtp_block_prefix):
+                    info.has_mtp = True
+                    info.mtp_source = f"tensor:{tname}"
+
+
+def inspect_gguf(
+    path: Path,
+    total_size_bytes: int | None = None,
+    shard_count: int = 1,
+    mmproj_path: Path | None = None,
+    extra_shards: list[Path] | None = None,
+) -> ModelInfo:
     """Read GGUF header metadata and tensor names without loading weights."""
     size_bytes = total_size_bytes if total_size_bytes is not None else path.stat().st_size
     model_id = path.stem
@@ -274,6 +392,11 @@ def inspect_gguf(path: Path, total_size_bytes: int | None = None, shard_count: i
             info.key_length = int(_get_arch("attention.key_length", 0) or 0)
             info.value_length = int(_get_arch("attention.value_length", 0) or 0)
             info.expert_count = int(_get_arch("expert_count", 0) or 0)
+            info.expert_used_count = int(_get_arch("expert_used_count", 0) or 0)
+            if _get_arch("ssm.conv_kernel", 0):
+                info.is_hybrid_attention = True
+            if _get_arch("embedding_length_per_layer", 0):
+                info.has_ple = True
 
             # Check metadata-level MTP indicators
             for k, v in meta.items():
@@ -283,15 +406,19 @@ def inspect_gguf(path: Path, total_size_bytes: int | None = None, shard_count: i
                     info.mtp_source = f"metadata:{k}={v}"
                     break
 
-            # Scan tensor names to reliably detect embedded MTP heads (e.g. mtp.*, nextn.*, blk.<block_count>.*)
+            # Scan tensor headers for embedded MTP heads and lazy PLE/Engram tables
             mtp_block_prefix = f"blk.{info.block_count}." if info.block_count > 0 else None
             for _ in range(tensor_count):
                 tname = _read_string(fh)
                 n_dims = _read_u32(fh)
-                # dims (n_dims * uint64) + ggml_type (uint32) + offset (uint64)
-                fh.seek(n_dims * 8 + 4 + 8, 1)
+                dims = [_read_u64(fh) for _ in range(n_dims)]
+                ggml_type = _read_u32(fh)
+                fh.seek(8, 1)  # offset
+                tl = tname.lower()
+                if "per_layer_token_embd" in tl and tl.endswith(".weight"):
+                    info.has_ple = True
+                    info.lazy_tensor_bytes += _tensor_nbytes(dims, ggml_type)
                 if not info.has_mtp:
-                    tl = tname.lower()
                     if "mtp" in tl or "nextn" in tl:
                         info.has_mtp = True
                         info.mtp_source = f"tensor:{tname}"
@@ -300,6 +427,11 @@ def inspect_gguf(path: Path, total_size_bytes: int | None = None, shard_count: i
                         info.mtp_source = f"tensor:{tname}"
 
             info.extra = meta
+        # Scan additional shards (if multi-shard GGUF) so PLE/MTP tensors in later shards are detected
+        if extra_shards:
+            mtp_block_prefix = f"blk.{info.block_count}." if info.block_count > 0 else None
+            for shard_path in extra_shards:
+                _scan_shard_tensors(shard_path, info, mtp_block_prefix)
     except Exception as exc:
         info.parse_error = str(exc)
 
@@ -348,9 +480,18 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
     for (parent, _base), items in sorted(shard_groups.items()):
         items.sort(key=lambda x: x[0])
         first_path = items[0][1]
+        other_paths = [p for _, p in items[1:]]
         total_size = sum(p.stat().st_size for _, p in items)
         mmproj = mmproj_by_dir.get(parent) if parent != models_dir else None
-        models.append(inspect_gguf(first_path, total_size_bytes=total_size, shard_count=len(items), mmproj_path=mmproj))
+        models.append(
+            inspect_gguf(
+                first_path,
+                total_size_bytes=total_size,
+                shard_count=len(items),
+                mmproj_path=mmproj,
+                extra_shards=other_paths,
+            )
+        )
 
     models.sort(key=lambda m: m.model_id.lower())
     return models
