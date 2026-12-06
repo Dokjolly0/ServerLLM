@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-from llmctl.cli import build_claude_env
+from llmctl.cli import build_claude_env, build_opencode_env
 from llmctl.config import AppConfig
 from llmctl.gguf import GGUF_MAGIC, ModelInfo, discover_models, inspect_gguf, resolve_model
 from llmctl.gpu import GpuInfo, plan_model_runtime
@@ -438,6 +438,30 @@ def test_build_claude_env_is_isolated() -> None:
     assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
     # Original environment dict untouched
     assert base["ANTHROPIC_API_KEY"] == "sk-real-cloud-key"
+
+
+def test_build_opencode_env_is_isolated() -> None:
+    import json
+
+    base = {"PATH": "/usr/bin"}
+    env = build_opencode_env(
+        "http://127.0.0.1:8080",
+        ["Qwen4-35B-A3B-UD-IQ4_XS", "Qwen3.8-27B-Q4_K_P"],
+        "Qwen4-35B-A3B-UD-IQ4_XS",
+        "sk-tailnet-local",
+        ctx_size=65536,
+        base_env=base,
+    )
+    assert "OPENCODE_CONFIG_CONTENT" in env
+    assert "OPENCODE_CONFIG_CONTENT" not in base
+    cfg = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+    assert cfg["model"] == "llmctl/Qwen4-35B-A3B-UD-IQ4_XS"
+    prov = cfg["provider"]["llmctl"]
+    assert prov["options"]["baseURL"] == "http://127.0.0.1:8080/v1"
+    assert prov["options"]["apiKey"] == "sk-tailnet-local"
+    assert set(prov["models"].keys()) == {"Qwen4-35B-A3B-UD-IQ4_XS", "Qwen3.8-27B-Q4_K_P"}
+    assert prov["models"]["Qwen4-35B-A3B-UD-IQ4_XS"]["limit"]["context"] == 65536
+
 
 
 

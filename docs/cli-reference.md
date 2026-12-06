@@ -104,6 +104,16 @@ llmctl claude -- -p "Spiega questo progetto"   # Inoltra argomenti extra a claud
 llmctl claude --dry-run                        # Mostra comando senza avviarlo
 ```
 
+### `llmctl opencode`
+Lancia **OpenCode** (se installato nel `PATH`) agganciato al server/modello `llama-server` attivo, **senza modificare `~/.config/opencode/`**: inietta la configurazione esclusivamente tramite la variabile d'ambiente `OPENCODE_CONFIG_CONTENT` sul singolo processo (registrando tutti i modelli esposti da `/models` e il limite di contesto esatto da `/slots`).
+
+```bash
+llmctl opencode                                # Avvio interattivo sul modello attivo
+llmctl opencode -m qwen4                       # Seleziona un modello specifico
+llmctl opencode -- run "Spiega questo repo"    # Inoltra argomenti extra a opencode
+llmctl opencode --dry-run                      # Mostra JSON inline e comando
+```
+
 ### `llmctl test` e `llmctl bench`
 Verifica API end-to-end e benchmark puro con `llama-bench`:
 ```bash

@@ -1100,6 +1100,166 @@ def run_claude(
     raise typer.Exit(code=rc)
 
 
+def build_opencode_env(
+    base_url: str,
+    model_ids: list[str],
+    active_model: str,
+    api_key: str,
+    *,
+    ctx_size: int | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build an isolated process-only environment for OpenCode without touching ~/.config/opencode/."""
+    env = dict(os.environ if base_env is None else base_env)
+    api_base = base_url.rstrip("/")
+    if not api_base.endswith("/v1"):
+        api_base = f"{api_base}/v1"
+
+    effective_ctx = ctx_size if (ctx_size and ctx_size > 0) else 65536
+    effective_out = min(16384, max(4096, effective_ctx // 4))
+
+    models_map: dict[str, dict[str, object]] = {}
+    for mid in (model_ids or [active_model]):
+        models_map[mid] = {
+            "name": mid,
+            "limit": {
+                "context": effective_ctx,
+                "output": effective_out,
+            },
+        }
+    if active_model not in models_map:
+        models_map[active_model] = {
+            "name": active_model,
+            "limit": {
+                "context": effective_ctx,
+                "output": effective_out,
+            },
+        }
+
+    oc_config = {
+        "$schema": "https://opencode.ai/config.json",
+        "model": f"llmctl/{active_model}",
+        "provider": {
+            "llmctl": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "RTX 4090 (llmctl)",
+                "options": {
+                    "baseURL": api_base,
+                    "apiKey": api_key or "sk-local",
+                },
+                "models": models_map,
+            }
+        },
+    }
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(oc_config)
+    return env
+
+
+@app.command(
+    name="opencode",
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
+)
+def run_opencode(
+    ctx: typer.Context,
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="ID modello o sottostringa (es. qwen4, q4)."),
+    url: Optional[str] = typer.Option(None, "--url", help="Override Base URL (default: server locale attivo)."),
+    api_key: Optional[str] = typer.Option(None, "--api-key", help="Override API key Bearer."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Mostra config inline e comando senza lanciare opencode."),
+) -> None:
+    """Lancia OpenCode agganciato al modello attivo (solo per questa sessione, senza toccare ~/.config/opencode)."""
+    oc_bin = shutil.which("opencode")
+    if not oc_bin and not dry_run:
+        console.print("[bold red]Errore:[/bold red] eseguibile `opencode` non trovato nel PATH.")
+        console.print("Puoi installarlo con:\n  [cyan]curl -fsSL https://opencode.ai/install | bash[/cyan]")
+        raise typer.Exit(code=1)
+
+    cfg = load_config()
+    state = get_running_state()
+
+    if url is None and state is None:
+        console.print("[yellow]Nessun server `llama-server` attivo.[/yellow]")
+        console.print("Avvialo prima con `llmctl start`, oppure passa `--url https://...`.")
+        raise typer.Exit(code=1)
+
+    base_url = url.rstrip("/") if url else f"http://127.0.0.1:{state.port}"  # type: ignore[union-attr]
+    effective_key = api_key if api_key is not None else (state.api_key if state else cfg.api_key)
+
+    target_model = model
+    available_ids: list[str] = []
+    if state is not None and url is None:
+        mcode, mdata = api_models(state.port, api_key=effective_key)
+        if mcode == 200 and isinstance(mdata, dict) and mdata.get("data"):
+            items = mdata["data"]
+            available_ids = [str(x.get("id", "")) for x in items if x.get("id")]
+            if target_model:
+                if target_model not in available_ids:
+                    matches = [i for i in available_ids if target_model.lower() in i.lower()]
+                    if len(matches) == 1:
+                        target_model = matches[0]
+            else:
+                loaded = [
+                    str(x["id"])
+                    for x in items
+                    if (x.get("status") or {}).get("value") in ("loaded", "ready")
+                ]
+                if loaded:
+                    target_model = loaded[0]
+                elif len(available_ids) == 1:
+                    target_model = available_ids[0]
+                elif available_ids and not dry_run:
+                    for idx, mid in enumerate(available_ids, start=1):
+                        console.print(f"  [yellow]{idx}[/yellow]. [cyan]{mid}[/cyan]")
+                    choice = IntPrompt.ask(
+                        "Scegli modello per OpenCode",
+                        choices=[str(i) for i in range(1, len(available_ids) + 1)],
+                        default=1,
+                    )
+                    target_model = available_ids[choice - 1]
+                elif available_ids:
+                    target_model = available_ids[0]
+
+    if not target_model:
+        if state and state.model_id:
+            target_model = state.model_id.split(",")[0].strip()
+        else:
+            console.print("[bold red]Specifica un modello con `--model <id>`.[/bold red]")
+            raise typer.Exit(code=1)
+
+    detected_ctx: int | None = None
+    if state is not None and url is None:
+        scode, sdata = api_slots(state.port, api_key=effective_key)
+        if scode == 200 and isinstance(sdata, list) and sdata and isinstance(sdata[0], dict):
+            n_ctx = int(sdata[0].get("n_ctx") or 0)
+            if n_ctx > 0:
+                detected_ctx = n_ctx
+
+    env = build_opencode_env(
+        base_url,
+        available_ids or [target_model],
+        target_model,
+        effective_key,
+        ctx_size=detected_ctx,
+    )
+    extra_args = list(ctx.args)
+    cmd = [oc_bin or "opencode", "--model", f"llmctl/{target_model}", *extra_args]
+
+    ctx_note = f"  ctx={detected_ctx:,}" if detected_ctx else ""
+    if dry_run:
+        console.print(f"[bold]Base URL:[/bold] {base_url}/v1")
+        console.print(f"[bold]Modello:[/bold]  [cyan]llmctl/{target_model}[/cyan]{ctx_note}")
+        console.print(f"[bold]Comando:[/bold]  {shlex.join(cmd)}")
+        console.print(Panel(Syntax(json.dumps(json.loads(env["OPENCODE_CONFIG_CONTENT"]), indent=2), "json", theme="monokai"), title="OPENCODE_CONFIG_CONTENT (solo processo)"))
+        console.print("[dim](Isolato tramite OPENCODE_CONFIG_CONTENT — ~/.config/opencode non viene modificato.)[/dim]")
+        return
+
+    console.print(
+        f"[bold green]Avvio OpenCode (isolato)[/bold green] → [cyan]llmctl/{target_model}[/cyan]{ctx_note} "
+        f"[dim]@ {base_url}/v1 (~/.config/opencode invariato)[/dim]"
+    )
+    rc = subprocess.run(cmd, env=env, check=False).returncode
+    raise typer.Exit(code=rc)
+
+
 @app.command()
 def bench(
     model: Optional[str] = typer.Argument(None, help="Model ID o sottostringa (es. q4, q5, q8)."),
