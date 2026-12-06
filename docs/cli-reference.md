@@ -98,10 +98,17 @@ llmctl restart                 # Riavvia con l'ultima configurazione usata
 ```
 
 ### `llmctl claude`
-Lancia **Claude Code** agganciato al server/modello `llama-server` attivo (tramite API Anthropic nativa `/v1/messages`), **senza modificare `~/.claude/`**: usa esclusivamente variabili d'ambiente isolate al singolo processo (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Quando esegui normalmente `claude`, continua a usare la tua configurazione standard.
+Lancia **Claude Code** agganciato al server/modello `llama-server` attivo (tramite API Anthropic nativa `/v1/messages`), **senza modificare `~/.claude/`**: usa esclusivamente variabili d'ambiente e flag CLI isolati al singolo processo (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Quando esegui normalmente `claude`, continua a usare la tua configurazione standard.
+
+Profili permessi (isolati alla sessione, evitano anche l'avviso *Auto mode can't check actions* su server locale):
+- **Default (`--safe` / `-P safe`)**: usa `--permission-mode acceptEdits` + whitelist `--allowedTools` per comandi non distruttivi (`ls`, `grep`, `python3`, `pytest`, `uv`, `git status/diff/log`, `rm -rf __pycache__*`, `rm -f *.db*`, `curl` su `localhost`/`127.0.0.1`, ecc.), chiedendo conferma solo per operazioni potenzialmente distruttive.
+- **`--allow-all` / `--yolo` (`-P all`)**: autorizza tutto senza conferme (`--dangerously-skip-permissions`).
+- **`--ask` (`-P ask`)**: richiede conferma manuale per ogni modifica e comando (`--permission-mode manual`).
 
 ```bash
-llmctl claude                                  # Avvio interattivo sul modello attivo
+llmctl claude                                  # Avvio interattivo (default: --safe, non distruttivo)
+llmctl claude --allow-all                      # Autorizza tutto senza conferme (--yolo)
+llmctl claude --ask                            # Conferma manuale per ogni azione
 llmctl claude -m qwen4                         # Seleziona un modello specifico (Router Mode)
 llmctl claude -- -p "Spiega questo progetto"   # Inoltra argomenti extra a claude
 llmctl claude --dry-run                        # Mostra comando senza avviarlo

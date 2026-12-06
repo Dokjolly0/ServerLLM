@@ -1047,6 +1047,110 @@ def build_claude_env(
     return env
 
 
+CLAUDE_SAFE_ALLOWED_TOOLS: tuple[str, ...] = (
+    # Read-only / inspection / local filesystem helpers
+    "Bash(ls)",
+    "Bash(ls *)",
+    "Bash(pwd)",
+    "Bash(cat *)",
+    "Bash(head *)",
+    "Bash(tail *)",
+    "Bash(wc *)",
+    "Bash(find *)",
+    "Bash(grep *)",
+    "Bash(rg *)",
+    "Bash(tree *)",
+    "Bash(file *)",
+    "Bash(stat *)",
+    "Bash(du *)",
+    "Bash(df *)",
+    "Bash(which *)",
+    "Bash(echo *)",
+    "Bash(printf *)",
+    "Bash(diff *)",
+    "Bash(sort *)",
+    "Bash(uniq *)",
+    "Bash(mkdir *)",
+    "Bash(touch *)",
+    "Bash(cp *)",
+    "Bash(mv *)",
+    # Python / JS / Rust / Go / C build, lint & test runners
+    "Bash(python *)",
+    "Bash(python3 *)",
+    "Bash(pytest)",
+    "Bash(pytest *)",
+    "Bash(uv *)",
+    "Bash(ruff *)",
+    "Bash(mypy *)",
+    "Bash(sqlite3 *)",
+    "Bash(node *)",
+    "Bash(npm test*)",
+    "Bash(npm run *)",
+    "Bash(npx *)",
+    "Bash(cargo test*)",
+    "Bash(cargo check*)",
+    "Bash(cargo build*)",
+    "Bash(go test*)",
+    "Bash(go build*)",
+    "Bash(make *)",
+    "Bash(cmake *)",
+    # Read-only git inspection
+    "Bash(git status*)",
+    "Bash(git diff*)",
+    "Bash(git log*)",
+    "Bash(git show*)",
+    "Bash(git branch*)",
+    "Bash(git rev-parse*)",
+    "Bash(git ls-files*)",
+    "Bash(git check-ignore*)",
+    # Non-destructive cache & test artifact cleanup
+    "Bash(rm -rf __pycache__*)",
+    "Bash(rm -r __pycache__*)",
+    "Bash(rm -rf */__pycache__*)",
+    "Bash(rm -rf .pytest_cache*)",
+    "Bash(rm -rf .mypy_cache*)",
+    "Bash(rm -rf .ruff_cache*)",
+    "Bash(rm -rf .cache*)",
+    "Bash(rm -f *.pyc*)",
+    "Bash(rm -f *.db*)",
+    "Bash(rm -f *.sqlite*)",
+    "Bash(rm -f *.tmp*)",
+    "Bash(rm *.db*)",
+    "Bash(rm *.sqlite*)",
+    # Localhost-only HTTP smoke tests
+    "Bash(curl *127.0.0.1*)",
+    "Bash(curl *localhost*)",
+)
+
+
+def build_claude_permission_args(mode: str, extra_args: list[str] | None = None) -> list[str]:
+    """Build isolated Claude Code CLI permission flags without touching ~/.claude/.
+
+    Modes:
+    - "safe": auto-approve file edits (`acceptEdits`) + curated non-destructive shell commands.
+    - "all":  bypass all permission prompts (`--dangerously-skip-permissions`).
+    - "ask":  manual confirmation for every action (`--permission-mode manual`).
+    """
+    extra = extra_args or []
+    explicit_flags = {"--permission-mode", "--dangerously-skip-permissions", "--allowedTools", "--allowed-tools"}
+    if any(arg in explicit_flags or arg.startswith("--permission-mode=") for arg in extra):
+        return []
+
+    norm = mode.lower().strip()
+    if norm == "all":
+        return ["--dangerously-skip-permissions"]
+    if norm == "ask":
+        return ["--permission-mode", "manual"]
+    if norm == "safe":
+        return [
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            ",".join(CLAUDE_SAFE_ALLOWED_TOOLS),
+        ]
+    raise ValueError(f"Modalità permessi non valida: {mode!r} (usa: safe, all, ask)")
+
+
 @app.command(
     name="claude",
     context_settings={"allow_extra_args": True, "ignore_unknown_options": True},
@@ -1056,9 +1160,40 @@ def run_claude(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="ID modello o sottostringa (es. qwen4, q4)."),
     url: Optional[str] = typer.Option(None, "--url", help="Override Base URL (default: server locale attivo)."),
     api_key: Optional[str] = typer.Option(None, "--api-key", help="Override API key Bearer."),
+    permissions: Optional[str] = typer.Option(
+        None,
+        "--permissions",
+        "-P",
+        help="Profilo permessi: safe (default: edit file + comandi non distruttivi) | all (tutto) | ask (manuale).",
+    ),
+    safe: bool = typer.Option(
+        False,
+        "--safe",
+        help="Autorizza edit file e comandi non distruttivi (comportamento di default).",
+    ),
+    allow_all: bool = typer.Option(
+        False,
+        "--allow-all",
+        "--yolo",
+        help="Autorizza TUTTI i comandi e azioni senza conferme (--dangerously-skip-permissions).",
+    ),
+    ask: bool = typer.Option(
+        False,
+        "--ask",
+        help="Chiedi conferma manuale per ogni modifica e comando (--permission-mode manual).",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run", help="Mostra env e comando senza lanciare claude."),
 ) -> None:
     """Lancia Claude Code agganciato al modello attivo (solo per questa sessione, senza toccare ~/.claude)."""
+    flag_choices = [name for name, active in (("safe", safe), ("all", allow_all), ("ask", ask)) if active]
+    if len(flag_choices) > 1 or (permissions is not None and flag_choices):
+        console.print("[bold red]Errore:[/bold red] specifica un solo profilo permessi (`--safe`, `--allow-all`, `--ask` oppure `--permissions`).")
+        raise typer.Exit(code=1)
+    perm_mode = (permissions or (flag_choices[0] if flag_choices else "safe")).lower().strip()
+    if perm_mode not in ("safe", "all", "ask"):
+        console.print(f"[bold red]Modalità permessi non valida:[/bold red] {perm_mode!r}. Usa: safe, all, ask.")
+        raise typer.Exit(code=1)
+
     claude_bin = shutil.which("claude")
     if not claude_bin:
         fallback = Path.home() / ".local" / "bin" / "claude"
@@ -1130,18 +1265,26 @@ def run_claude(
 
     env = build_claude_env(base_url, target_model, effective_key, ctx_size=detected_ctx)
     extra_args = list(ctx.args)
-    cmd = [claude_bin or "claude", "--model", target_model, *extra_args]
+    perm_args = build_claude_permission_args(perm_mode, extra_args)
+    cmd = [claude_bin or "claude", *perm_args, "--model", target_model, *extra_args]
 
     ctx_note = f"  ctx={detected_ctx:,}" if detected_ctx else ""
+    perm_label = {
+        "safe": "[green]safe[/green] (edit + comandi non distruttivi)",
+        "all": "[bold yellow]ALL[/bold yellow] (--dangerously-skip-permissions)",
+        "ask": "[dim]ask[/dim] (conferma manuale)",
+    }[perm_mode]
     if dry_run:
         console.print(f"[bold]Base URL:[/bold] {env['ANTHROPIC_BASE_URL']}")
         console.print(f"[bold]Modello:[/bold]  [cyan]{target_model}[/cyan]{ctx_note}")
+        console.print(f"[bold]Permessi:[/bold] {perm_label}")
         console.print(f"[bold]Comando:[/bold]  {shlex.join(cmd)}")
-        console.print("[dim](Isolato tramite variabili d'ambiente del solo processo — ~/.claude non viene modificato.)[/dim]")
+        console.print("[dim](Isolato tramite variabili d'ambiente e flag del solo processo — ~/.claude non viene modificato.)[/dim]")
         return
 
     console.print(
-        f"[bold green]Avvio Claude Code (isolato)[/bold green] → [cyan]{target_model}[/cyan]{ctx_note} "
+        f"[bold green]Avvio Claude Code (isolato)[/bold green] → [cyan]{target_model}[/cyan]{ctx_note}  "
+        f"permessi={perm_label} "
         f"[dim]@ {base_url} (~/.claude invariato)[/dim]"
     )
     rc = subprocess.run(cmd, env=env, check=False).returncode
