@@ -1267,9 +1267,20 @@ def run_opencode(
     if is_v2:
         # In OpenCode v2, --standalone runs a private isolated server that reads OPENCODE_CONFIG_CONTENT
         # and uses "model": "llmctl/<target_model>" from that config without touching the background service.
+        # Pass the current directory explicitly when launching the TUI so OpenCode doesn't default to $HOME.
+        v2_subcommands = {
+            "upgrade", "update", "uninstall", "acp", "api", "debug", "auth",
+            "mcp", "plugin", "models", "stats", "mini", "run", "session",
+            "service", "reload", "machine", "pair", "serve",
+        }
+        has_subcmd = bool(extra_args and extra_args[0] in v2_subcommands)
+        has_positional_dir = any(not a.startswith("-") for a in extra_args)
+
         cmd = [oc_bin or "opencode", *extra_args]
         if "--standalone" not in cmd and "--server" not in cmd:
             cmd.append("--standalone")
+        if not has_subcmd and not has_positional_dir:
+            cmd.append(str(Path.cwd()))
     else:
         cmd = [oc_bin or "opencode", "--model", f"llmctl/{target_model}", *extra_args]
 
