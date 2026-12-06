@@ -13,6 +13,7 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "llmctl"
 CONFIG_FILE = CONFIG_DIR / "config.toml"
 STATE_FILE = STATE_DIR / "state.json"
+BENCHMARKS_FILE = STATE_DIR / "benchmarks.json"
 LOG_FILE = STATE_DIR / "llama-server.log"
 PRESETS_FILE = CONFIG_DIR / "presets.ini"
 
@@ -176,3 +177,23 @@ def save_state(state: RuntimeState, path: Path = STATE_FILE) -> Path:
 def clear_state(path: Path = STATE_FILE) -> None:
     if path.exists():
         path.unlink()
+
+
+def load_benchmarks(path: Path = BENCHMARKS_FILE) -> dict[str, dict[str, float]]:
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_benchmark(model_id: str, gen_tps: float, prompt_tps: float = 0.0, path: Path = BENCHMARKS_FILE) -> None:
+    data = load_benchmarks(path)
+    data[model_id] = {
+        "gen_tps": round(float(gen_tps), 1),
+        "prompt_tps": round(float(prompt_tps), 1),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

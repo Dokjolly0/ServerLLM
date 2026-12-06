@@ -372,5 +372,51 @@ def test_root_mmproj_matching_and_vision_toggle(tmp_path: Path) -> None:
     assert "--mmproj" in cmd_tight and "--no-mmproj-offload" in cmd_tight
 
 
+def test_tokens_per_sec_estimates_are_physically_ordered(tmp_path: Path) -> None:
+    gpu = _mock_rtx_4090(used_mib=2500)
+    dense_q4 = ModelInfo(
+        model_id="Dense-27B-Q4",
+        path=tmp_path / "d4.gguf",
+        size_bytes=int(16.7 * 1024**3),
+        block_count=65,
+        kv_layer_count=16,
+        head_count_kv=4,
+        key_length=256,
+        has_mtp=True,
+    )
+    dense_q8 = ModelInfo(
+        model_id="Dense-27B-Q8",
+        path=tmp_path / "d8.gguf",
+        size_bytes=int(29.3 * 1024**3),
+        block_count=65,
+        kv_layer_count=16,
+        head_count_kv=4,
+        key_length=256,
+    )
+    moe_q4 = ModelInfo(
+        model_id="MoE-35B-A3B-IQ4",
+        path=tmp_path / "m4.gguf",
+        size_bytes=int(29.8 * 1024**3),
+        lazy_tensor_bytes=int(10.7 * 1024**3),
+        has_ple=True,
+        block_count=41,
+        kv_layer_count=10,
+        head_count_kv=2,
+        key_length=256,
+        expert_count=256,
+        expert_used_count=8,
+        has_mtp=True,
+    )
+
+    p_d4 = plan_model_runtime(dense_q4, gpu)
+    p_d8 = plan_model_runtime(dense_q8, gpu)
+    p_m4 = plan_model_runtime(moe_q4, gpu)
+
+    assert 50.0 <= p_d4.est_tps <= 85.0
+    assert 3.0 <= p_d8.est_tps <= 15.0
+    assert p_m4.est_tps > p_d4.est_tps > p_d8.est_tps
+
+
+
 
 

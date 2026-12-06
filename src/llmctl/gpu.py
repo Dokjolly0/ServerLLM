@@ -26,6 +26,35 @@ _KV_BYTES_PER_ELEMENT: dict[str, float] = {
 
 _CTX_LADDER = [131072, 114688, 98304, 81920, 65536, 49152, 32768, 24576, 16384, 12288, 8192, 4096]
 
+# Peak memory bandwidth (GB/s) for common NVIDIA GPUs (used for bandwidth-bound tok/s estimates)
+_GPU_BANDWIDTH_GBS: list[tuple[str, float]] = [
+    ("5090", 1792.0),
+    ("5080", 960.0),
+    ("5070 ti", 896.0),
+    ("5070", 672.0),
+    ("4090", 1008.0),
+    ("4080", 717.0),
+    ("4070 ti super", 672.0),
+    ("4070", 504.0),
+    ("3090", 936.0),
+    ("3080 ti", 912.0),
+    ("3080", 760.0),
+    ("rtx 6000 ada", 960.0),
+    ("l40s", 864.0),
+    ("a100", 1935.0),
+    ("h100", 3350.0),
+]
+
+
+def estimate_gpu_bandwidth_gbs(gpu: GpuInfo | None) -> float:
+    if gpu is None:
+        return 1008.0  # Default RTX 4090
+    name = gpu.name.lower()
+    for needle, bw in _GPU_BANDWIDTH_GBS:
+        if needle in name:
+            return bw
+    return 600.0
+
 
 @dataclass
 class GpuProcess:
@@ -79,6 +108,7 @@ class RuntimePlan:
     use_lazy_ssd: bool = False
     override_tensors: list[str] = field(default_factory=list)
     moe_cache_mib: int = 0
+    est_tps: float = 0.0
     notes: list[str] = field(default_factory=list)
 
 
@@ -171,6 +201,54 @@ def estimate_kv_mib_per_1k_tokens(model: ModelInfo, kv_type: str = "q8_0") -> fl
 
     # Conservative fallback for ~27B-32B dense models when GGUF headers are unavailable
     return 96.0 * (bpe / 1.0625)
+
+
+def estimate_tokens_per_sec(
+    model: ModelInfo,
+    gpu: GpuInfo | None,
+    *,
+    fit: FitStatus,
+    use_mtp: bool,
+    weights_mib: int,
+    available_vram_mib: int,
+    moe_cache_mib: int = 0,
+) -> float:
+    """Physics-based memory-bandwidth tok/s estimate for token generation."""
+    gpu_bw_gbs = estimate_gpu_bandwidth_gbs(gpu)
+    # Effective achievable llama.cpp CUDA bandwidth (~72% dense, ~66% sparse MoE routing)
+    eff_gpu_bw = gpu_bw_gbs * (0.66 if model.is_moe else 0.72)
+    # Dual-channel DDR5 effective host bandwidth for offloaded layers (~65 GB/s on Ryzen 7000/9000)
+    eff_ram_bw = 65.0
+
+    resident_gb = max(0.2, (weights_mib * 1024 * 1024) / 1e9)
+
+    if model.is_moe and model.expert_count > 0:
+        active_experts = model.expert_used_count if model.expert_used_count > 0 else max(1, model.expert_count // 16)
+        expert_ratio = min(1.0, active_experts / float(model.expert_count))
+        # Always-active trunk (attention, DeltaNet, shared experts, lm_head ~21%) + active routed experts
+        active_fraction = min(1.0, 0.21 + 0.79 * expert_ratio)
+        active_gb = max(1.0, resident_gb * active_fraction)
+    else:
+        active_gb = resident_gb
+
+    if fit == "hybrid":
+        # Estimate fraction of resident weights that actually fit in VRAM
+        usable_for_weights_mib = max(0, available_vram_mib - 900)
+        gpu_frac = min(0.98, max(0.05, usable_for_weights_mib / max(1, weights_mib)))
+        if model.is_moe and moe_cache_mib > 0:
+            # --moe-cache-mib keeps hot experts in VRAM, boosting effective GPU hit rate
+            gpu_frac = min(0.98, gpu_frac + 0.12 * (1.0 - gpu_frac))
+        gpu_bytes_gb = active_gb * gpu_frac
+        ram_bytes_gb = active_gb * (1.0 - gpu_frac)
+        sec_per_tok = (gpu_bytes_gb / eff_gpu_bw) + (ram_bytes_gb / eff_ram_bw)
+    else:
+        sec_per_tok = active_gb / eff_gpu_bw
+
+    base_tps = 1.0 / max(1e-4, sec_per_tok)
+    if use_mtp:
+        # Built-in MTP speculative decoding yields ~1.55x-1.70x real-world speedup
+        base_tps *= 1.62
+    return round(base_tps, 1)
 
 
 def _best_ctx_for_budget(
@@ -337,6 +415,15 @@ def plan_model_runtime(
         if use_mtp:
             notes.append("MTP disabilitato in modalità ibrida per evitare overhead sul bus PCIe.")
             use_mtp = False
+        est_tps = estimate_tokens_per_sec(
+            model,
+            gpu,
+            fit="hybrid",
+            use_mtp=use_mtp,
+            weights_mib=weights_mib,
+            available_vram_mib=budget_mib,
+            moe_cache_mib=moe_cache,
+        )
         return RuntimePlan(
             model=model,
             fit="hybrid",
@@ -354,6 +441,7 @@ def plan_model_runtime(
             use_lazy_ssd=use_lazy_ssd,
             override_tensors=override_tensors,
             moe_cache_mib=moe_cache,
+            est_tps=est_tps,
             notes=notes,
         )
 
@@ -381,6 +469,16 @@ def plan_model_runtime(
     if use_mtp:
         notes.append(f"MTP Speculative Decoding attivo ({model.mtp_source}).")
 
+    est_tps = estimate_tokens_per_sec(
+        model,
+        gpu,
+        fit=fit_status,
+        use_mtp=use_mtp,
+        weights_mib=weights_mib,
+        available_vram_mib=budget_mib,
+        moe_cache_mib=0,
+    )
+
     return RuntimePlan(
         model=model,
         fit=fit_status,
@@ -398,5 +496,6 @@ def plan_model_runtime(
         use_lazy_ssd=use_lazy_ssd,
         override_tensors=override_tensors,
         moe_cache_mib=0,
+        est_tps=est_tps,
         notes=notes,
     )

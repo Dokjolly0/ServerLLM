@@ -27,8 +27,10 @@ from llmctl.config import (
     PRESETS_FILE,
     AppConfig,
     RuntimeState,
+    load_benchmarks,
     load_config,
     load_state,
+    save_benchmark,
     save_config,
     save_state,
 )
@@ -223,9 +225,12 @@ def models(
         for m in found
     ]
 
+    benchmarks = load_benchmarks()
+
     if as_json:
         out = []
         for p in plans:
+            meas = benchmarks.get(p.model.model_id)
             out.append(
                 {
                     "model_id": p.model.model_id,
@@ -245,6 +250,8 @@ def models(
                     "ngl": p.ngl,
                     "use_mtp": p.use_mtp,
                     "est_vram_gib": round(p.est_total_vram_mib / 1024.0, 2),
+                    "est_tps": p.est_tps,
+                    "measured_tps": meas.get("gen_tps") if meas else None,
                 }
             )
         console.print_json(json.dumps(out))
@@ -265,6 +272,7 @@ def models(
     table.add_column("Fit 4090", justify="center")
     table.add_column("Ctx (KV)", justify="right")
     table.add_column("VRAM", justify="right")
+    table.add_column("Tok/s", justify="right")
 
     for idx, plan in enumerate(plans, start=1):
         m = plan.model
@@ -284,6 +292,12 @@ def models(
             if m.has_ple and m.lazy_tensor_bytes > 0
             else f"{m.size_gib:.1f} GiB"
         )
+        meas = benchmarks.get(m.model_id)
+        if meas and meas.get("gen_tps"):
+            tps_str = f"[bold green]{meas['gen_tps']:.0f} t/s ★[/bold green]"
+        else:
+            tps_color = "green" if plan.est_tps >= 80 else ("cyan" if plan.est_tps >= 35 else "yellow")
+            tps_str = f"[{tps_color}]~{plan.est_tps:.0f} t/s[/{tps_color}]"
         table.add_row(
             str(idx),
             m.model_id,
@@ -294,9 +308,11 @@ def models(
             _fit_badge(plan.fit),
             f"{plan.ctx_size:,} ({plan.kv_type})",
             f"{plan.est_total_vram_mib / 1024:.1f} GiB",
+            tps_str,
         )
 
     console.print(table)
+    console.print("[dim]Tok/s: ~stima da banda GPU/RAM e parametri attivi; ★ = velocità reale misurata con `llmctl test`.[/dim]")
 
 
 @app.command()
@@ -385,7 +401,9 @@ def start(
         table.add_column("MTP", justify="center")
         table.add_column("Fit RTX 4090", justify="center")
         table.add_column("Ctx Auto (KV)", justify="right")
+        table.add_column("Tok/s", justify="right")
 
+        benchmarks = load_benchmarks()
         table.add_row(
             "0",
             "[bold green]Router Mode[/bold green] (tutti i modelli, hot-swap + auto-unload)",
@@ -393,8 +411,14 @@ def start(
             "[green]Auto[/green]",
             "[green]Dinamico[/green]",
             "Per modello",
+            "-",
         )
         for idx, p in enumerate(plans, start=1):
+            meas = benchmarks.get(p.model.model_id)
+            if meas and meas.get("gen_tps"):
+                tps_str = f"[bold green]{meas['gen_tps']:.0f} t/s ★[/bold green]"
+            else:
+                tps_str = f"~{p.est_tps:.0f} t/s"
             table.add_row(
                 str(idx),
                 p.model.model_id,
@@ -402,6 +426,7 @@ def start(
                 "[green]SÌ[/green]" if p.use_mtp else "[dim]-[/dim]",
                 _fit_badge(p.fit),
                 f"{p.ctx_size:,} ({p.kv_type})",
+                tps_str,
             )
         console.print(table)
 
@@ -946,6 +971,7 @@ def test(
         stats.append(f"Prompt: [bold green]{pp_tps:.1f} tok/s[/bold green]")
     if tg_tps:
         stats.append(f"Generazione: [bold green]{tg_tps:.1f} tok/s[/bold green]")
+        save_benchmark(target_model, gen_tps=float(tg_tps), prompt_tps=float(pp_tps or 0.0))
     if usage.get("completion_tokens"):
         stats.append(f"Token generati: {usage['completion_tokens']}")
     console.print("  |  ".join(stats))
