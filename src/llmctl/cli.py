@@ -36,7 +36,7 @@ from llmctl.config import (
     save_state,
 )
 from llmctl.gguf import ModelInfo, discover_models, resolve_model
-from llmctl.gpu import GpuInfo, RuntimePlan, plan_model_runtime, query_gpu
+from llmctl.gpu import GpuInfo, RuntimePlan, effective_gpu_for_planning, plan_model_runtime, query_gpu
 from llmctl.monitor import run_watch_dashboard
 from llmctl.presets import (
     build_router_cmd,
@@ -52,6 +52,7 @@ from llmctl.server import (
     api_test_chat,
     api_unload_all,
     api_unload_model,
+    find_llama_server_pid,
     get_running_state,
     start_background,
     start_foreground,
@@ -203,6 +204,8 @@ def models(
     """Scansiona la cartella modelli, ispeziona i GGUF e stima il fit in VRAM."""
     cfg = load_config()
     gpu = query_gpu()
+    running = get_running_state()
+    plan_gpu = effective_gpu_for_planning(gpu, find_llama_server_pid(running.pid) if running else None)
     found = discover_models(cfg.models_path)
 
     if not found:
@@ -216,7 +219,7 @@ def models(
     plans = [
         plan_model_runtime(
             m,
-            gpu,
+            plan_gpu,
             kv_type=kv_type,
             enable_mtp=use_mtp,
             enable_vision=use_vis,
@@ -313,6 +316,10 @@ def models(
         )
 
     console.print(table)
+    if plan_gpu is not gpu and plan_gpu is not None:
+        console.print(
+            f"[dim]Stime calcolate con {plan_gpu.free_gib:.1f} GiB liberi (includendo la VRAM liberabile dal llama-server attivo).[/dim]"
+        )
     console.print("[dim]Tok/s: ~stima da banda GPU/RAM e parametri attivi; ★ = velocità reale misurata con `llmctl test`.[/dim]")
 
 
@@ -333,6 +340,16 @@ def start(
     cache_ram: Optional[int] = typer.Option(None, "--cache-ram", help="RAM in MiB per prompt cache multi-agente (default: auto da RAM sistema)."),
     mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Abilita/disabilita speculative decoding MTP."),
     vision: Optional[bool] = typer.Option(None, "--vision/--no-vision", help="Abilita/disabilita Vision (mmproj) se disponibile (default: ON)."),
+    think_budget: Optional[int] = typer.Option(
+        None,
+        "--think-budget",
+        help="Budget max token per <think> (default: 4096; -1 = illimitato, 0 = disabilitato).",
+    ),
+    preserve_reasoning: Optional[bool] = typer.Option(
+        None,
+        "--preserve-reasoning/--no-preserve-reasoning",
+        help="Mantieni i blocchi <think> storici nel contesto (default: OFF per non gonfiare la chat).",
+    ),
     parallel: Optional[int] = typer.Option(None, "--parallel", "-np", help="Numero di slot paralleli (default: 1)."),
     idle: Optional[int] = typer.Option(None, "--idle", help="Secondi di inattività prima di scaricare la VRAM (0 = disabilitato)."),
     api_key: Optional[str] = typer.Option(None, "--api-key", help="API key Bearer (vuota = nessuna auth)."),
@@ -359,6 +376,11 @@ def start(
         console.print(f"[dim]{msg}[/dim]")
 
     gpu = query_gpu()
+    plan_gpu = (
+        effective_gpu_for_planning(gpu, find_llama_server_pid(running.pid))
+        if (dry_run and running is not None)
+        else gpu
+    )
     found = discover_models(cfg.models_path)
     if not found and (router or not model or not Path(model).expanduser().is_file()):
         console.print(f"[bold red]Nessun modello .gguf trovato in {cfg.models_path}[/bold red]")
@@ -367,6 +389,8 @@ def start(
     kv_type = kv or cfg.kv_cache_type
     use_mtp = cfg.enable_mtp if mtp is None else mtp
     use_vis = cfg.enable_vision if vision is None else vision
+    effective_think = cfg.reasoning_budget if think_budget is None else think_budget
+    effective_preserve = cfg.preserve_reasoning if preserve_reasoning is None else preserve_reasoning
     listen_port = port if port is not None else cfg.port
     https_port = ts_port if ts_port is not None else cfg.tailscale_https_port
     effective_key = cfg.api_key if api_key is None else api_key
@@ -385,7 +409,7 @@ def start(
         plans = [
             plan_model_runtime(
                 m,
-                gpu,
+                plan_gpu,
                 kv_type=kv_type,
                 enable_mtp=use_mtp,
                 enable_vision=use_vis,
@@ -459,12 +483,14 @@ def start(
         ini_text, plans = render_presets_ini(
             found,
             cfg,
-            gpu,
+            plan_gpu,
             kv_type=kv_type,
             enable_mtp=use_mtp,
             enable_vision=use_vis,
             parallel=effective_parallel,
             cache_ram_mib=effective_cache_ram,
+            reasoning_budget=effective_think,
+            preserve_reasoning=effective_preserve,
             include_hybrid=not exclude_hybrid,
         )
         if not plans:
@@ -519,7 +545,7 @@ def start(
 
         plan = plan_model_runtime(
             selected_model,
-            gpu,
+            plan_gpu,
             kv_type=kv_type,
             ctx_override=ctx,
             enable_mtp=use_mtp,
@@ -530,6 +556,12 @@ def start(
         if not interactive_used:
             _print_gpu_banner(gpu)
         extras: list[str] = []
+        if effective_think < 0:
+            extras.append("think=[bold]∞[/bold]")
+        elif effective_think == 0:
+            extras.append("think=[bold]OFF[/bold]")
+        else:
+            extras.append(f"think=[bold]{effective_think}[/bold]")
         if plan.use_vision:
             extras.append("vision=[bold green]CPU[/bold green]" if plan.vision_on_cpu else "vision=[bold green]GPU[/bold green]")
         if plan.use_lazy_ssd:
@@ -556,6 +588,8 @@ def start(
             parallel=effective_parallel,
             idle_seconds=effective_idle,
             cache_ram_mib=effective_cache_ram,
+            reasoning_budget=effective_think,
+            preserve_reasoning=effective_preserve,
         )
         if dry_run:
             console.print("\n[bold]Comando:[/bold]")
@@ -1364,6 +1398,8 @@ def bench(
 def presets(
     output: Optional[Path] = typer.Option(None, "--output", "-o", help="Percorso file presets.ini da scrivere."),
     kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache (q8_0, q4_0, f16)."),
+    think_budget: Optional[int] = typer.Option(None, "--think-budget", help="Budget max token per <think> (default: 4096; -1 = illimitato, 0 = OFF)."),
+    preserve_reasoning: Optional[bool] = typer.Option(None, "--preserve-reasoning/--no-preserve-reasoning", help="Mantieni i blocchi <think> storici nel contesto (default: OFF)."),
     exclude_hybrid: bool = typer.Option(False, "--exclude-hybrid", help="Escludi modelli che superano la VRAM."),
     write: bool = typer.Option(True, "--write/--no-write", help="Scrive il file su disco."),
 ) -> None:
@@ -1376,7 +1412,13 @@ def presets(
         raise typer.Exit(code=1)
 
     ini_text, _plans = render_presets_ini(
-        found, cfg, gpu, kv_type=kv, include_hybrid=not exclude_hybrid
+        found,
+        cfg,
+        gpu,
+        kv_type=kv,
+        reasoning_budget=think_budget,
+        preserve_reasoning=preserve_reasoning,
+        include_hybrid=not exclude_hybrid,
     )
     target = output or PRESETS_FILE
     if write:

@@ -189,6 +189,32 @@ def query_gpu() -> GpuInfo | None:
     )
 
 
+def effective_gpu_for_planning(gpu: GpuInfo | None, llama_pid: int | None = None) -> GpuInfo | None:
+    """Return a GpuInfo snapshot reclaiming VRAM held by llmctl's active llama-server.
+
+    Used by read-only inspection (`llmctl models`) and `--dry-run` so estimates reflect
+    the real VRAM available once the running server is stopped or replaced.
+    """
+    if gpu is None or llama_pid is None:
+        return gpu
+    reclaimed = sum(p.used_mib for p in gpu.processes if p.pid == llama_pid)
+    if reclaimed <= 0:
+        return gpu
+    return GpuInfo(
+        index=gpu.index,
+        name=gpu.name,
+        total_mib=gpu.total_mib,
+        used_mib=max(0, gpu.used_mib - reclaimed),
+        free_mib=min(gpu.total_mib, gpu.free_mib + reclaimed),
+        temperature_c=gpu.temperature_c,
+        power_draw_w=gpu.power_draw_w,
+        power_limit_w=gpu.power_limit_w,
+        utilization_pct=gpu.utilization_pct,
+        persistence_mode=gpu.persistence_mode,
+        processes=[p for p in gpu.processes if p.pid != llama_pid],
+    )
+
+
 def estimate_kv_mib_per_1k_tokens(model: ModelInfo, kv_type: str = "q8_0") -> float:
     """Estimate KV cache MiB per 1024 tokens from GGUF architecture metadata."""
     bpe = _KV_BYTES_PER_ELEMENT.get(kv_type.lower(), 1.0625)
@@ -298,8 +324,8 @@ def plan_model_runtime(
 
     if gpu is not None:
         if use_total_vram_budget:
-            # Reserve realistic desktop/KDE + safety headroom (~2.4 GiB) for static presets.ini
-            budget_mib = max(0, gpu.total_mib - max(2400, safety_margin_mib + 1400))
+            # Reserve realistic desktop/KDE + browser/IDE + safety headroom (~3.0 GiB) for static presets.ini
+            budget_mib = max(0, gpu.total_mib - max(3000, safety_margin_mib + 2000))
         else:
             budget_mib = max(0, gpu.free_mib - safety_margin_mib)
     else:
@@ -398,7 +424,8 @@ def plan_model_runtime(
             if kv_type.lower() == "auto":
                 effective_kv = "q4_0"
                 kv_per_1k = estimate_kv_mib_per_1k_tokens(model, effective_kv)
-            chosen_ctx = ctx_override if ctx_override else min(65536, model_max_ctx)
+            auto_hybrid_ctx = 98304 if budget_mib >= 16000 else 65536
+            chosen_ctx = ctx_override if ctx_override else min(auto_hybrid_ctx, model_max_ctx)
         else:
             chosen_ctx = ctx_override if ctx_override else min(16384, model_max_ctx)
         est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
@@ -456,15 +483,30 @@ def plan_model_runtime(
     est_total = weights_mib + compute_overhead_mib + est_kv
 
     fit_status: FitStatus = "full_vram"
-    if borrowed_margin or est_total > budget_mib or chosen_ctx <= 24576:
-        if est_total > budget_mib:
-            fit_status = "tight_vram"
-            notes.append(
-                f"Contesto richiesto ({chosen_ctx}) stretto per la VRAM libera attuale; --fit on proteggerà da OOM."
-            )
-        elif borrowed_margin or remaining_for_kv < 3500:
-            fit_status = "tight_vram"
-            notes.append("Margine VRAM ridotto con desktop KDE attivo: evita app GPU pesanti in parallelo.")
+    if est_total > budget_mib:
+        fit_status = "tight_vram"
+        notes.append(
+            f"Contesto richiesto ({chosen_ctx}) stretto per la VRAM libera attuale; --fit on proteggerà da OOM."
+        )
+    elif borrowed_margin or remaining_for_kv < 1500 or chosen_ctx <= 24576:
+        fit_status = "tight_vram"
+        notes.append("Margine VRAM ridotto con desktop KDE attivo: --fit on attivo come protezione OOM.")
+
+    # For low-KV MoE models in tight_vram (where --fit on + ngl="auto" already protects against OOM),
+    # ensure automatic context never drops below 96K when >= 16 GiB VRAM is available.
+    if (
+        ctx_override is None
+        and fit_status == "tight_vram"
+        and model.is_moe
+        and effective_kv == "q4_0"
+        and kv_per_1k <= 15.0
+        and budget_mib >= 16000
+    ):
+        min_moe_ctx = min(98304, model_max_ctx)
+        if chosen_ctx < min_moe_ctx:
+            chosen_ctx = min_moe_ctx
+            est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
+            est_total = weights_mib + compute_overhead_mib + est_kv
 
     if use_mtp:
         notes.append(f"MTP Speculative Decoding attivo ({model.mtp_source}).")

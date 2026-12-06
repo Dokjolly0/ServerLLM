@@ -8,7 +8,7 @@ from pathlib import Path
 from llmctl.cli import build_claude_env, build_opencode_env
 from llmctl.config import AppConfig
 from llmctl.gguf import GGUF_MAGIC, ModelInfo, discover_models, inspect_gguf, resolve_model
-from llmctl.gpu import GpuInfo, plan_model_runtime
+from llmctl.gpu import GpuInfo, GpuProcess, effective_gpu_for_planning, plan_model_runtime
 from llmctl.monitor import LiveThroughputTracker, render_sparkline
 from llmctl.presets import build_router_cmd, build_single_model_cmd, render_presets_ini
 from llmctl.server import parse_prometheus_metrics, wrap_with_sleep_inhibit
@@ -175,6 +175,8 @@ def test_presets_ini_and_commands(tmp_path: Path) -> None:
     assert "version = 1" in ini
     assert "parallel = 1" in ini
     assert "cache-ram = 24576" in ini
+    assert "reasoning-budget = 4096" in ini
+    assert "no-reasoning-preserve = true" in ini
     assert "n-parallel" not in ini
     assert len(plans) == 2
 
@@ -191,8 +193,23 @@ def test_presets_ini_and_commands(tmp_path: Path) -> None:
     assert "draft-mtp" in cmd_single
     assert "--cache-ram" in cmd_single
     assert "24576" in cmd_single
+    assert "--reasoning-budget" in cmd_single
+    assert "4096" in cmd_single
+    assert "--no-reasoning-preserve" in cmd_single
     assert "--cache-reuse" not in cmd_single
     assert "--parallel" in cmd_single
+
+    # Overrides: unlimited reasoning (-1) and preserve_reasoning=True omit the protective defaults
+    ini_unlim, _ = render_presets_ini([m1], cfg, gpu, reasoning_budget=-1, preserve_reasoning=True)
+    assert "reasoning-budget" not in ini_unlim
+    assert "no-reasoning-preserve" not in ini_unlim
+    cmd_unlim = build_single_model_cmd(
+        cfg, plans[0], host="127.0.0.1", port=8080, api_key="sk-test", reasoning_budget=-1, preserve_reasoning=True
+    )
+    assert "--reasoning-budget" not in cmd_unlim
+    assert "--no-reasoning-preserve" not in cmd_unlim
+    cmd_off = build_single_model_cmd(cfg, plans[0], host="127.0.0.1", port=8080, api_key="sk-test", reasoning_budget=0)
+    assert cmd_off[cmd_off.index("--reasoning-budget") + 1] == "0"
 
     cmd_router = build_router_cmd(cfg, tmp_path / "presets.ini", host="127.0.0.1,100.74.249.108", port=8080, api_key="sk-test")
     assert "--models-preset" in cmd_router
@@ -316,14 +333,38 @@ def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
     assert "--override-tensor" in cmd and "per_layer_token_embd=CPU" in cmd
     assert "--cache-reuse" not in cmd
 
-    # If resident weights exceed 24 GiB (e.g. Q6_K = 53 GiB total, 35 GiB resident), enable --moe-cache-mib
+    # If resident weights exceed 24 GiB (e.g. Q6_K = 53 GiB total, 35 GiB resident), enable --moe-cache-mib and 96K ctx
     info_q6 = inspect_gguf(p, total_size_bytes=53 * 1024**3)
     plan_q6 = plan_model_runtime(info_q6, gpu, kv_type="auto", cpu_threads=16)
     assert plan_q6.fit == "hybrid"
     assert plan_q6.use_lazy_ssd is True
     assert plan_q6.moe_cache_mib == 2048
+    assert plan_q6.kv_type == "q4_0"
+    assert plan_q6.ctx_size == 98304
     cmd_q6 = build_single_model_cmd(cfg, plan_q6, host="127.0.0.1", port=8080, api_key="sk")
     assert "--moe-cache-mib" in cmd_q6 and "2048" in cmd_q6
+
+    # On tighter VRAM (< 16 GiB budget), hybrid MoE safely falls back to 64K
+    tight_gpu = _mock_rtx_4090(used_mib=10500)
+    plan_q6_small = plan_model_runtime(info_q6, tight_gpu, kv_type="auto", cpu_threads=16)
+    assert plan_q6_small.fit == "hybrid"
+    assert plan_q6_small.ctx_size == 65536
+
+
+def test_effective_gpu_reclaims_active_llama_server_vram() -> None:
+    gpu = _mock_rtx_4090(used_mib=23200)
+    gpu.processes = [
+        GpuProcess(pid=1234, name="kwin_wayland", used_mib=400),
+        GpuProcess(pid=41040, name="/projects/ServerLLM/llama.cpp/build/bin/llama-server", used_mib=20006),
+    ]
+    eff = effective_gpu_for_planning(gpu, llama_pid=41040)
+    assert eff is not None
+    assert eff.free_mib == gpu.free_mib + 20006
+    assert eff.used_mib == gpu.used_mib - 20006
+    assert len(eff.processes) == 1
+    # Original object unchanged
+    assert gpu.used_mib == 23200
+    assert effective_gpu_for_planning(gpu, llama_pid=None) is gpu
 
 
 def test_root_mmproj_matching_and_vision_toggle(tmp_path: Path) -> None:

@@ -80,6 +80,8 @@ class AppConfig:
     enable_mtp: bool = True
     enable_vision: bool = True
     prevent_sleep: bool = True
+    reasoning_budget: int = 4096  # -1 = unlimited, 0 = disabled, N > 0 = max thinking tokens
+    preserve_reasoning: bool = False  # False -> --no-reasoning-preserve (prevents context bloat)
 
     @property
     def models_path(self) -> Path:
