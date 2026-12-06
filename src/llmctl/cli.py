@@ -1016,6 +1016,10 @@ def run_claude(
 ) -> None:
     """Lancia Claude Code agganciato al modello attivo (solo per questa sessione, senza toccare ~/.claude)."""
     claude_bin = shutil.which("claude")
+    if not claude_bin:
+        fallback = Path.home() / ".local" / "bin" / "claude"
+        if fallback.is_file():
+            claude_bin = str(fallback)
     if not claude_bin and not dry_run:
         console.print("[bold red]Errore:[/bold red] eseguibile `claude` non trovato nel PATH.")
         raise typer.Exit(code=1)
@@ -1168,6 +1172,14 @@ def run_opencode(
 ) -> None:
     """Lancia OpenCode agganciato al modello attivo (solo per questa sessione, senza toccare ~/.config/opencode)."""
     oc_bin = shutil.which("opencode")
+    if not oc_bin:
+        for fallback in (
+            Path.home() / ".opencode" / "bin" / "opencode",
+            Path.home() / ".local" / "bin" / "opencode",
+        ):
+            if fallback.is_file():
+                oc_bin = str(fallback)
+                break
     if not oc_bin and not dry_run:
         console.print("[bold red]Errore:[/bold red] eseguibile `opencode` non trovato nel PATH.")
         console.print("Puoi installarlo con:\n  [cyan]curl -fsSL https://opencode.ai/install | bash[/cyan]")
