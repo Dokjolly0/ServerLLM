@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
+from llmctl.cli import build_claude_env
 from llmctl.config import AppConfig
 from llmctl.gguf import GGUF_MAGIC, ModelInfo, discover_models, inspect_gguf, resolve_model
 from llmctl.gpu import GpuInfo, plan_model_runtime
@@ -415,6 +416,29 @@ def test_tokens_per_sec_estimates_are_physically_ordered(tmp_path: Path) -> None
     assert 50.0 <= p_d4.est_tps <= 85.0
     assert 3.0 <= p_d8.est_tps <= 15.0
     assert p_m4.est_tps > p_d4.est_tps > p_d8.est_tps
+
+
+def test_build_claude_env_is_isolated() -> None:
+    base = {"PATH": "/usr/bin", "ANTHROPIC_API_KEY": "sk-real-cloud-key"}
+    env = build_claude_env(
+        "http://127.0.0.1:8080/",
+        "Qwen4-35B-A3B-UD-IQ4_XS",
+        "sk-tailnet-local",
+        ctx_size=65536,
+        base_env=base,
+    )
+    assert env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8080"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-tailnet-local"
+    assert "ANTHROPIC_API_KEY" not in env
+    assert env["ANTHROPIC_MODEL"] == "Qwen4-35B-A3B-UD-IQ4_XS"
+    assert env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "Qwen4-35B-A3B-UD-IQ4_XS"
+    assert env["CLAUDE_CODE_SUBAGENT_MODEL"] == "Qwen4-35B-A3B-UD-IQ4_XS"
+    assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "65536"
+    assert env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "16384"
+    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    # Original environment dict untouched
+    assert base["ANTHROPIC_API_KEY"] == "sk-real-cloud-key"
+
 
 
 

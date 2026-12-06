@@ -63,6 +63,11 @@ Gli agent harness (che leggono file, eseguono comandi bash ed editano codice) va
 - **Continue:** aggiungi il modello in `~/.continue/config.yaml` con `provider: openai`, `apiBase` e `apiKey`.
 
 ### Harness da Terminale (CLI)
+- **Claude Code (`claude`, via `llmctl claude`):** la build di `llama-server` espone nativamente `/v1/messages`. Con `llmctl claude` avvii Claude Code puntato al modello locale attivo in modo 100% isolato (solo variabili d'ambiente di sessione, senza alterare `~/.claude/`):
+  ```bash
+  llmctl start Qwen4-35B-A3B-UD-IQ4_XS --expose local
+  llmctl claude
+  ```
 - **OpenCode / Aider / `deepseek-harness`:** imposta le variabili d'ambiente standard OpenAI-compatible sul PC client:
   ```bash
   export OPENAI_BASE_URL="https://pc-4090-fedora.<tailnet>.ts.net/v1"

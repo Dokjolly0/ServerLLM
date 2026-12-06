@@ -94,6 +94,16 @@ llmctl stop                    # Arresta llama-server e spegne tailscale serve
 llmctl restart                 # Riavvia con l'ultima configurazione usata
 ```
 
+### `llmctl claude`
+Lancia **Claude Code** agganciato al server/modello `llama-server` attivo (tramite API Anthropic nativa `/v1/messages`), **senza modificare `~/.claude/`**: usa esclusivamente variabili d'ambiente isolate al singolo processo (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_*_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`). Quando esegui normalmente `claude`, continua a usare la tua configurazione standard.
+
+```bash
+llmctl claude                                  # Avvio interattivo sul modello attivo
+llmctl claude -m qwen4                         # Seleziona un modello specifico (Router Mode)
+llmctl claude -- -p "Spiega questo progetto"   # Inoltra argomenti extra a claude
+llmctl claude --dry-run                        # Mostra comando senza avviarlo
+```
+
 ### `llmctl test` e `llmctl bench`
 Verifica API end-to-end e benchmark puro con `llama-bench`:
 ```bash
