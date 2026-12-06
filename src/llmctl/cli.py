@@ -194,6 +194,7 @@ def main(
 def models(
     kv: Optional[str] = typer.Option(None, "--kv", help="Tipo KV cache (auto, q8_0, q4_0, f16)."),
     mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Considera MTP speculative decoding."),
+    vision: Optional[bool] = typer.Option(None, "--vision/--no-vision", help="Considera proiettore Vision (mmproj) se presente."),
     as_json: bool = typer.Option(False, "--json", help="Output in formato JSON."),
 ) -> None:
     """Scansiona la cartella modelli, ispeziona i GGUF e stima il fit in VRAM."""
@@ -207,6 +208,7 @@ def models(
 
     kv_type = kv or cfg.kv_cache_type
     use_mtp = cfg.enable_mtp if mtp is None else mtp
+    use_vis = cfg.enable_vision if vision is None else vision
 
     plans = [
         plan_model_runtime(
@@ -214,6 +216,7 @@ def models(
             gpu,
             kv_type=kv_type,
             enable_mtp=use_mtp,
+            enable_vision=use_vis,
             safety_margin_mib=cfg.vram_safety_margin_mib,
             cpu_threads=cfg.cpu_threads,
         )
@@ -273,6 +276,8 @@ def models(
             tags.append("MoE")
         if m.has_ple:
             tags.append("SSD")
+        if plan.use_vision:
+            tags.append("Vis")
         arch_str = f"{m.architecture} ({','.join(tags)})" if tags else m.architecture
         peso_str = (
             f"{m.vram_weights_gib:.1f}G+{m.lazy_size_gib:.1f}G"
@@ -310,6 +315,7 @@ def start(
     kv: Optional[str] = typer.Option(None, "--kv", help="Quantizzazione KV cache (auto, q8_0, q4_0, f16)."),
     cache_ram: Optional[int] = typer.Option(None, "--cache-ram", help="RAM in MiB per prompt cache multi-agente (default: auto da RAM sistema)."),
     mtp: Optional[bool] = typer.Option(None, "--mtp/--no-mtp", help="Abilita/disabilita speculative decoding MTP."),
+    vision: Optional[bool] = typer.Option(None, "--vision/--no-vision", help="Abilita/disabilita Vision (mmproj) se disponibile (default: ON)."),
     parallel: Optional[int] = typer.Option(None, "--parallel", "-np", help="Numero di slot paralleli (default: 1)."),
     idle: Optional[int] = typer.Option(None, "--idle", help="Secondi di inattività prima di scaricare la VRAM (0 = disabilitato)."),
     api_key: Optional[str] = typer.Option(None, "--api-key", help="API key Bearer (vuota = nessuna auth)."),
@@ -343,6 +349,7 @@ def start(
 
     kv_type = kv or cfg.kv_cache_type
     use_mtp = cfg.enable_mtp if mtp is None else mtp
+    use_vis = cfg.enable_vision if vision is None else vision
     listen_port = port if port is not None else cfg.port
     https_port = ts_port if ts_port is not None else cfg.tailscale_https_port
     effective_key = cfg.api_key if api_key is None else api_key
@@ -364,6 +371,7 @@ def start(
                 gpu,
                 kv_type=kv_type,
                 enable_mtp=use_mtp,
+                enable_vision=use_vis,
                 safety_margin_mib=cfg.vram_safety_margin_mib,
                 cpu_threads=cfg.cpu_threads,
             )
@@ -428,6 +436,7 @@ def start(
             gpu,
             kv_type=kv_type,
             enable_mtp=use_mtp,
+            enable_vision=use_vis,
             parallel=effective_parallel,
             cache_ram_mib=effective_cache_ram,
             include_hybrid=not exclude_hybrid,
@@ -488,12 +497,15 @@ def start(
             kv_type=kv_type,
             ctx_override=ctx,
             enable_mtp=use_mtp,
+            enable_vision=use_vis,
             safety_margin_mib=cfg.vram_safety_margin_mib,
             cpu_threads=cfg.cpu_threads,
         )
         if not interactive_used:
             _print_gpu_banner(gpu)
         extras: list[str] = []
+        if plan.use_vision:
+            extras.append("vision=[bold green]ON[/bold green]")
         if plan.use_lazy_ssd:
             extras.append("lazy-ssd=[bold green]ON[/bold green]")
         if plan.moe_cache_mib > 0:

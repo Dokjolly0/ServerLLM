@@ -74,6 +74,7 @@ class RuntimePlan:
     est_kv_mib: int
     est_total_vram_mib: int
     available_vram_mib: int
+    use_vision: bool = False
     use_lazy_ssd: bool = False
     override_tensors: list[str] = field(default_factory=list)
     moe_cache_mib: int = 0
@@ -203,6 +204,7 @@ def plan_model_runtime(
     kv_type: str = "auto",
     ctx_override: int | None = None,
     enable_mtp: bool = True,
+    enable_vision: bool = True,
     safety_margin_mib: int = 1024,
     cpu_threads: int = 16,
     use_total_vram_budget: bool = False,
@@ -237,9 +239,12 @@ def plan_model_runtime(
         else:
             notes.append("SSD/RAM Lazy Streaming attivo (--load-mode mmap --lazy-mode on, per_layer_token_embd=CPU).")
 
+    use_vision = bool(enable_vision and model.mmproj_path is not None and model.mmproj_path.exists())
     weights_mib = int(round(model.vram_weights_mib if use_lazy_ssd else model.size_mib))
-    if model.mmproj_path is not None and model.mmproj_path.exists():
-        weights_mib += int(round(model.mmproj_path.stat().st_size / (1024**2)))
+    if use_vision and model.mmproj_path is not None:
+        mm_mib = int(round(model.mmproj_path.stat().st_size / (1024**2)))
+        weights_mib += mm_mib
+        notes.append(f"Vision (mmproj) attivo: {model.mmproj_path.name} (+{mm_mib / 1024:.2f} GiB VRAM).")
     if enable_mtp and model.mtp_draft_path is not None and model.mtp_draft_path.exists():
         weights_mib += int(round(model.mtp_draft_path.stat().st_size / (1024**2)))
 
@@ -305,6 +310,7 @@ def plan_model_runtime(
             est_kv_mib=est_kv,
             est_total_vram_mib=weights_mib + compute_overhead_mib + est_kv,
             available_vram_mib=budget_mib,
+            use_vision=use_vision,
             use_lazy_ssd=use_lazy_ssd,
             override_tensors=override_tensors,
             moe_cache_mib=moe_cache,
@@ -347,6 +353,7 @@ def plan_model_runtime(
         est_kv_mib=est_kv,
         est_total_vram_mib=est_total,
         available_vram_mib=budget_mib,
+        use_vision=use_vision,
         use_lazy_ssd=use_lazy_ssd,
         override_tensors=override_tensors,
         moe_cache_mib=0,

@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 
 from llmctl.config import AppConfig
-from llmctl.gguf import GGUF_MAGIC, ModelInfo, inspect_gguf, resolve_model
+from llmctl.gguf import GGUF_MAGIC, ModelInfo, discover_models, inspect_gguf, resolve_model
 from llmctl.gpu import GpuInfo, plan_model_runtime
 from llmctl.monitor import LiveThroughputTracker, render_sparkline
 from llmctl.presets import build_router_cmd, build_single_model_cmd, render_presets_ini
@@ -323,6 +323,26 @@ def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
     assert plan_q6.moe_cache_mib == 2048
     cmd_q6 = build_single_model_cmd(cfg, plan_q6, host="127.0.0.1", port=8080, api_key="sk")
     assert "--moe-cache-mib" in cmd_q6 and "2048" in cmd_q6
+
+
+def test_root_mmproj_matching_and_vision_toggle(tmp_path: Path) -> None:
+    _write_synthetic_gguf(tmp_path / "Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf")
+    mm = tmp_path / "mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf"
+    mm.write_bytes(b"\x00" * 1024)
+
+    found = discover_models(tmp_path)
+    assert len(found) == 1
+    assert found[0].mmproj_path == mm
+
+    gpu = _mock_rtx_4090()
+    cfg = AppConfig(models_dir=str(tmp_path), llama_cpp_dir="/projects/ServerLLM/llama.cpp")
+    p_on = plan_model_runtime(found[0], gpu, enable_vision=True)
+    p_off = plan_model_runtime(found[0], gpu, enable_vision=False)
+    assert p_on.use_vision is True
+    assert p_off.use_vision is False
+    assert "--mmproj" in build_single_model_cmd(cfg, p_on, host="127.0.0.1", port=8080, api_key="sk")
+    assert "--mmproj" not in build_single_model_cmd(cfg, p_off, host="127.0.0.1", port=8080, api_key="sk")
+
 
 
 

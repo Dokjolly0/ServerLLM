@@ -77,6 +77,7 @@ class AppConfig:
     vram_safety_margin_mib: int = 1024
     cpu_threads: int = field(default_factory=detect_physical_cores)
     enable_mtp: bool = True
+    enable_vision: bool = True
     prevent_sleep: bool = True
 
     @property

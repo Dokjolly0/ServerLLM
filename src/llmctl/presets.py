@@ -16,6 +16,7 @@ def render_presets_ini(
     *,
     kv_type: str | None = None,
     enable_mtp: bool | None = None,
+    enable_vision: bool | None = None,
     parallel: int | None = None,
     cache_ram_mib: int | None = None,
     include_hybrid: bool = True,
@@ -23,6 +24,7 @@ def render_presets_ini(
     """Build a llama-server v1 presets.ini tailored to RTX 4090 + detected GGUF metadata."""
     kv = kv_type or cfg.kv_cache_type
     mtp = cfg.enable_mtp if enable_mtp is None else enable_mtp
+    vis = cfg.enable_vision if enable_vision is None else enable_vision
     n_par = parallel if parallel is not None else cfg.parallel
     cram = cfg.cache_ram_mib if cache_ram_mib is None else cache_ram_mib
 
@@ -51,6 +53,7 @@ def render_presets_ini(
             gpu,
             kv_type=kv,
             enable_mtp=mtp,
+            enable_vision=vis,
             safety_margin_mib=cfg.vram_safety_margin_mib,
             cpu_threads=cfg.cpu_threads,
             use_total_vram_budget=True,
@@ -74,7 +77,7 @@ def render_presets_ini(
             lines.append(f"moe-cache-mib = {plan.moe_cache_mib}")
         if not model.is_hybrid_attention and cfg.cache_reuse > 0:
             lines.append(f"cache-reuse = {cfg.cache_reuse}")
-        if model.mmproj_path is not None:
+        if plan.use_vision and model.mmproj_path is not None:
             lines.append(f"mmproj = {model.mmproj_path}")
         if plan.cpu_threads is not None:
             lines.append(f"threads = {plan.cpu_threads}")
@@ -141,7 +144,7 @@ def build_single_model_cmd(
         cmd.extend(["--moe-cache-mib", str(plan.moe_cache_mib)])
     if not plan.model.is_hybrid_attention and cfg.cache_reuse > 0:
         cmd.extend(["--cache-reuse", str(cfg.cache_reuse)])
-    if plan.model.mmproj_path is not None:
+    if plan.use_vision and plan.model.mmproj_path is not None:
         cmd.extend(["--mmproj", str(plan.model.mmproj_path)])
     if plan.cpu_threads is not None:
         cmd.extend(["--threads", str(plan.cpu_threads)])

@@ -444,6 +444,24 @@ def inspect_gguf(
     return info
 
 
+def _match_root_mmproj(model_name: str, root_mmprojs: list[Path]) -> Path | None:
+    """Match a root-level mmproj-<family>-*.gguf file to models sharing that family prefix."""
+    ml = model_name.lower()
+    best: tuple[int, Path] | None = None
+    for mp in root_mmprojs:
+        stem = mp.stem.lower()
+        for prefix in ("mmproj-", "mmproj_"):
+            if stem.startswith(prefix):
+                stem = stem[len(prefix):]
+                break
+        # Strip trailing precision suffix like -bf16, -f16, -f32, -q8_0
+        family = re.sub(r"[-_](?:bf16|f16|f32|fp16|q8_0)$", "", stem)
+        if len(family) >= 4 and ml.startswith(family):
+            if best is None or len(family) > best[0]:
+                best = (len(family), mp)
+    return best[1] if best is not None else None
+
+
 def discover_models(models_dir: Path) -> list[ModelInfo]:
     """Discover all GGUF models in models_dir (top-level and 1-level subdirs)."""
     if not models_dir.exists():
@@ -458,14 +476,18 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
                 if sub.is_file() and sub.suffix.lower() == ".gguf":
                     candidates.append(sub)
 
-    # Group mmproj and mtp sidecar files by directory
+    # Group mmproj and mtp sidecar files by directory (and track root-level mmproj files)
     mmproj_by_dir: dict[Path, Path] = {}
+    root_mmprojs: list[Path] = []
     mtp_by_dir: dict[Path, Path] = {}
     llm_files: list[Path] = []
     for f in candidates:
         low = f.name.lower()
         if low.startswith("mmproj"):
-            mmproj_by_dir.setdefault(f.parent, f)
+            if f.parent == models_dir:
+                root_mmprojs.append(f)
+            else:
+                mmproj_by_dir.setdefault(f.parent, f)
         elif low.startswith("mtp-") or low.startswith("mtp_"):
             mtp_by_dir.setdefault(f.parent, f)
         else:
@@ -484,16 +506,24 @@ def discover_models(models_dir: Path) -> list[ModelInfo]:
 
     models: list[ModelInfo] = []
     for f in standalone:
-        mmproj = mmproj_by_dir.get(f.parent) if f.parent != models_dir else None
+        mmproj = (
+            mmproj_by_dir.get(f.parent)
+            if f.parent != models_dir
+            else _match_root_mmproj(f.stem, root_mmprojs)
+        )
         mtp_sidecar = mtp_by_dir.get(f.parent) if f.parent != models_dir else None
         models.append(inspect_gguf(f, mmproj_path=mmproj, mtp_draft_path=mtp_sidecar))
 
-    for (parent, _base), items in sorted(shard_groups.items()):
+    for (parent, base), items in sorted(shard_groups.items()):
         items.sort(key=lambda x: x[0])
         first_path = items[0][1]
         other_paths = [p for _, p in items[1:]]
         total_size = sum(p.stat().st_size for _, p in items)
-        mmproj = mmproj_by_dir.get(parent) if parent != models_dir else None
+        mmproj = (
+            mmproj_by_dir.get(parent)
+            if parent != models_dir
+            else _match_root_mmproj(base, root_mmprojs)
+        )
         mtp_sidecar = mtp_by_dir.get(parent) if parent != models_dir else None
         models.append(
             inspect_gguf(
