@@ -65,7 +65,7 @@ class AppConfig:
     port: int = 8080
     tailscale_https_port: int = 443
     api_key: str = "sk-tailnet-local"
-    default_expose: str = "local"  # local | tailscale | tailscale-bind | lan
+    default_expose: str = "lan"  # local | tailscale | tailscale-bind | lan
     idle_unload_seconds: int = 1800
     kv_cache_type: str = "auto"  # auto | q8_0 | q4_0 | f16 | bf16
     cache_ram_mib: int = field(default_factory=detect_cache_ram_mib)
