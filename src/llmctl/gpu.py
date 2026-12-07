@@ -430,6 +430,14 @@ def plan_model_runtime(
             chosen_ctx = ctx_override if ctx_override else min(16384, model_max_ctx)
         est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
         moe_cache = 2048 if model.is_moe else 0
+        if override_tensors:
+            # llama.cpp aborts --fit when tensor_buft_overrides are set by the user, and hybrid
+            # offload relies on --fit to split layers: let --fit place the PLE tensors too.
+            override_tensors = []
+            notes.append(
+                "Override per_layer_token_embd=CPU rimosso in modalità ibrida: --fit ignora la distribuzione "
+                "dei layer se ci sono --override-tensor (lazy mmap resta attivo)."
+            )
         if model.is_moe:
             notes.append(
                 f"MoE parzialmente in RAM ({budget_mib / 1024:.1f} GiB VRAM utili): "
@@ -482,15 +490,31 @@ def plan_model_runtime(
 
     est_total = weights_mib + compute_overhead_mib + est_kv
 
+    # llama.cpp's --fit aborts when --override-tensor is set (lazy SSD streaming), so there is
+    # no automatic OOM safety net in that case: context must stay within the estimated budget.
+    fit_available = not override_tensors
+
     fit_status: FitStatus = "full_vram"
     if est_total > budget_mib:
         fit_status = "tight_vram"
-        notes.append(
-            f"Contesto richiesto ({chosen_ctx}) stretto per la VRAM libera attuale; --fit on proteggerà da OOM."
-        )
+        if fit_available:
+            notes.append(
+                f"Contesto richiesto ({chosen_ctx}) stretto per la VRAM libera attuale; --fit on proteggerà da OOM."
+            )
+        else:
+            notes.append(
+                f"Contesto richiesto ({chosen_ctx}) oltre la VRAM stimata e --fit non è disponibile con "
+                "--override-tensor: rischio OOM, riduci --ctx."
+            )
     elif borrowed_margin or remaining_for_kv < 1500 or chosen_ctx <= 24576:
         fit_status = "tight_vram"
-        notes.append("Margine VRAM ridotto con desktop KDE attivo: --fit on attivo come protezione OOM.")
+        if fit_available:
+            notes.append("Margine VRAM ridotto con desktop KDE attivo: --fit on attivo come protezione OOM.")
+        else:
+            notes.append(
+                "Margine VRAM ridotto con desktop KDE attivo: contesto limitato al budget stimato "
+                "(--fit disattivato da llama.cpp con --override-tensor)."
+            )
 
     # For low-KV MoE models in tight_vram (where --fit on + ngl="auto" already protects against OOM),
     # ensure automatic context never drops below 96K when >= 16 GiB VRAM is available.
@@ -503,7 +527,10 @@ def plan_model_runtime(
         and budget_mib >= 16000
     ):
         min_moe_ctx = min(98304, model_max_ctx)
-        if chosen_ctx < min_moe_ctx:
+        floor_kv = int(round((min_moe_ctx / 1024.0) * kv_per_1k))
+        # Without --fit (override-tensor active) only raise the floor if it really fits the budget.
+        floor_fits = weights_mib + compute_overhead_mib + floor_kv <= budget_mib
+        if chosen_ctx < min_moe_ctx and (fit_available or floor_fits):
             chosen_ctx = min_moe_ctx
             est_kv = int(round((chosen_ctx / 1024.0) * kv_per_1k))
             est_total = weights_mib + compute_overhead_mib + est_kv
@@ -524,7 +551,7 @@ def plan_model_runtime(
     return RuntimePlan(
         model=model,
         fit=fit_status,
-        ngl="auto" if fit_status == "tight_vram" else "all",
+        ngl="auto" if (fit_status == "tight_vram" and fit_available) else "all",
         ctx_size=chosen_ctx,
         kv_type=effective_kv,
         use_mtp=use_mtp,

@@ -81,6 +81,7 @@ def render_presets_ini(
             lines.append("lazy-mode = on")
         if plan.override_tensors:
             lines.append(f"override-tensor = {','.join(plan.override_tensors)}")
+            lines.append("fit = off")
         if plan.moe_cache_mib > 0:
             lines.append(f"moe-cache-mib = {plan.moe_cache_mib}")
         if not model.is_hybrid_attention and cfg.cache_reuse > 0:
@@ -144,10 +145,13 @@ def build_single_model_cmd(
         "--batch-size", str(cfg.batch_size),
         "--ubatch-size", str(cfg.ubatch_size),
         "--parallel", str(n_par),
-        "--fit", "on",
-        "--fit-target", str(cfg.vram_safety_margin_mib),
         "--jinja",
     ]
+    if plan.override_tensors:
+        # llama.cpp aborts --fit when tensor_buft_overrides are set: be explicit instead of a no-op.
+        cmd.extend(["--fit", "off"])
+    else:
+        cmd.extend(["--fit", "on", "--fit-target", str(cfg.vram_safety_margin_mib)])
     if think_budget >= 0:
         cmd.extend(["--reasoning-budget", str(think_budget)])
     if not keep_reasoning:

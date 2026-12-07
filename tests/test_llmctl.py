@@ -337,6 +337,10 @@ def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
     assert "--lazy-mode" in cmd and "on" in cmd
     assert "--override-tensor" in cmd and "per_layer_token_embd=CPU" in cmd
     assert "--cache-reuse" not in cmd
+    # llama.cpp aborts --fit with tensor overrides: llmctl must disable it explicitly, not claim OOM protection
+    assert cmd[cmd.index("--fit") + 1] == "off"
+    assert "--fit-target" not in cmd
+    assert not any("--fit on" in n for n in plan_q4.notes)
 
     # If resident weights exceed 24 GiB (e.g. Q6_K = 53 GiB total, 35 GiB resident), enable --moe-cache-mib and 96K ctx
     info_q6 = inspect_gguf(p, total_size_bytes=53 * 1024**3)
@@ -348,6 +352,10 @@ def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
     assert plan_q6.ctx_size == 98304
     cmd_q6 = build_single_model_cmd(cfg, plan_q6, host="127.0.0.1", port=8080, api_key="sk")
     assert "--moe-cache-mib" in cmd_q6 and "2048" in cmd_q6
+    # Hybrid placement needs --fit, so the PLE override is dropped and --fit stays on
+    assert plan_q6.override_tensors == []
+    assert "--override-tensor" not in cmd_q6
+    assert cmd_q6[cmd_q6.index("--fit") + 1] == "on"
 
     # On tighter VRAM (< 16 GiB budget), hybrid MoE safely falls back to 64K
     tight_gpu = _mock_rtx_4090(used_mib=10500)
