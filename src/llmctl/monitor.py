@@ -17,7 +17,14 @@ from rich.text import Text
 
 from llmctl.config import LOG_FILE, RuntimeState
 from llmctl.gpu import GpuInfo, query_gpu
-from llmctl.server import api_metrics, api_slots, find_llama_server_pid, is_pid_llama_server, tail_log
+from llmctl.server import (
+    api_metrics,
+    api_slots,
+    find_llama_server_pid,
+    is_pid_llama_server,
+    sleep_inhibit_active,
+    tail_log,
+)
 
 _SPARK_CHARS = "▁▂▃▄▅▆▇█"
 
@@ -312,8 +319,8 @@ def build_watch_renderable(
 
     inhibit_badge = (
         f"[green]{state.sleep_inhibit}[/green]"
-        if state.sleep_inhibit and state.sleep_inhibit != "off"
-        else "[yellow]off[/yellow]"
+        if sleep_inhibit_active(state.sleep_inhibit)
+        else f"[yellow]{state.sleep_inhibit or 'off'}[/yellow]"
     )
     gpu_lines.append(
         f"[bold]Mode:[/bold]   {state.mode.upper()}   [bold]Expose:[/bold] [green]{state.expose}[/green]   [bold]No-Sleep:[/bold] {inhibit_badge}"

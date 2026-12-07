@@ -267,7 +267,7 @@ def test_sleep_inhibit_wrapper_and_systemd_unit(tmp_path: Path) -> None:
     assert unwrapped == base
     assert mode_off == "off"
 
-    wrapped, mode_on = wrap_with_sleep_inhibit(base, enabled=True)
+    wrapped, mode_on = wrap_with_sleep_inhibit(base, enabled=True, probe=False)
     assert wrapped[-2:] == ["--port", "8080"]
     assert mode_on != "off"
     assert "systemd" in mode_on
@@ -540,3 +540,53 @@ def test_build_claude_permission_args() -> None:
 
 
 
+
+
+def test_sleep_inhibit_denied_by_polkit_falls_back(monkeypatch) -> None:
+    import llmctl.server as server_mod
+
+    monkeypatch.setattr(server_mod.shutil, "which", lambda name: "/usr/bin/systemd-inhibit" if name == "systemd-inhibit" else None)
+    monkeypatch.setattr(server_mod, "probe_systemd_inhibit", lambda _bin: (False, "Access denied"))
+    base = ["/usr/bin/llama-server", "--port", "8080"]
+    cmd, mode = server_mod.wrap_with_sleep_inhibit(base, enabled=True)
+    assert cmd == base
+    assert mode == server_mod.SLEEP_INHIBIT_DENIED
+    assert not server_mod.sleep_inhibit_active(mode)
+    assert server_mod.sleep_inhibit_active("systemd")
+    assert not server_mod.sleep_inhibit_active("off")
+
+
+def test_tailscale_serve_skipped_when_https_disabled(monkeypatch) -> None:
+    import llmctl.tailscale as ts_mod
+
+    status = ts_mod.TailscaleStatus(installed=True, running=True, backend_state="Running", ipv4="100.64.0.1", https_enabled=False)
+    monkeypatch.setattr(ts_mod, "get_tailscale_status", lambda: status)
+
+    def _no_serve(*_a, **_k):
+        raise AssertionError("tailscale serve must not run without HTTPS")
+
+    monkeypatch.setattr(ts_mod.subprocess, "run", _no_serve)
+    ok, msg = ts_mod.enable_tailscale_serve(8080)
+    assert not ok
+    assert "tailscale-bind" in msg
+
+
+def test_tailscale_status_reads_cert_domains(monkeypatch) -> None:
+    import json as _json
+    import subprocess as _sp
+
+    import llmctl.tailscale as ts_mod
+
+    payload = {
+        "BackendState": "Running",
+        "Self": {"TailscaleIPs": ["100.64.0.1"], "DNSName": "box.tail.ts.net.", "HostName": "box"},
+        "CertDomains": ["box.tail.ts.net"],
+    }
+    monkeypatch.setattr(ts_mod.shutil, "which", lambda _n: "/usr/bin/tailscale")
+    monkeypatch.setattr(
+        ts_mod.subprocess, "run",
+        lambda *a, **k: _sp.CompletedProcess(a[0], 0, stdout=_json.dumps(payload), stderr=""),
+    )
+    assert ts_mod.get_tailscale_status().https_enabled
+    payload.pop("CertDomains")
+    assert not ts_mod.get_tailscale_status().https_enabled

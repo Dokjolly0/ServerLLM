@@ -28,6 +28,7 @@ class TailscaleStatus:
     dns_name: str = ""
     ipv4: str = ""
     tailnet: str = ""
+    https_enabled: bool = False  # tailnet has HTTPS certificates (CertDomains) → `tailscale serve` usable
     peers: list[TailscalePeer] = field(default_factory=list)
     error: str | None = None
 
@@ -103,6 +104,7 @@ def get_tailscale_status() -> TailscaleStatus:
         dns_name=dns_name,
         ipv4=ipv4,
         tailnet=tailnet,
+        https_enabled=bool(data.get("CertDomains")),
         peers=peers,
     )
 
@@ -133,11 +135,21 @@ def format_tailscale_serve_url(ts: TailscaleStatus, https_port: int = 443) -> st
     return f"https://{host}:{https_port}"
 
 
+TAILSCALE_HTTPS_DISABLED_MSG = (
+    "HTTPS non è abilitato sul tailnet: `tailscale serve` resterebbe in attesa di conferma interattiva.\n"
+    "Abilita MagicDNS + HTTPS Certificates su https://login.tailscale.com/admin/dns, "
+    "oppure usa `--expose tailscale-bind` (HTTP diretto sull'IP 100.x, nessun HTTPS richiesto)."
+)
+
+
 def enable_tailscale_serve(local_port: int, https_port: int = 443) -> tuple[bool, str]:
     """Expose http://127.0.0.1:<local_port> privately on the tailnet over HTTPS."""
     ts = get_tailscale_status()
     if not ts.running:
         return False, ts.error or f"Tailscale non attivo (stato: {ts.backend_state}). Esegui `sudo tailscale up`."
+
+    if not ts.https_enabled:
+        return False, TAILSCALE_HTTPS_DISABLED_MSG
 
     cmd = ["tailscale", "serve", "--bg"]
     if https_port != 443:
@@ -146,6 +158,11 @@ def enable_tailscale_serve(local_port: int, https_port: int = 443) -> tuple[bool
 
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+    except subprocess.TimeoutExpired:
+        return False, (
+            "`tailscale serve` non ha risposto entro 15s (di solito attende l'attivazione di Serve/HTTPS "
+            "dal pannello admin).\n" + TAILSCALE_HTTPS_DISABLED_MSG
+        )
     except (subprocess.SubprocessError, OSError) as exc:
         return False, str(exc)
 

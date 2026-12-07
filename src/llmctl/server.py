@@ -76,24 +76,75 @@ def is_pid_llama_server(pid: int | None) -> bool:
     return "llama-server" in cmdline
 
 
-def wrap_with_sleep_inhibit(cmd: list[str], *, enabled: bool = True) -> tuple[list[str], str]:
-    """Wrap command with systemd-inhibit (and kde-inhibit on KDE Plasma) to prevent system sleep."""
+SLEEP_INHIBIT_DENIED = "denied"
+
+
+def sleep_inhibit_active(mode: str | None) -> bool:
+    """True when the recorded inhibit mode means system sleep is actually blocked."""
+    return bool(mode) and mode not in ("off", SLEEP_INHIBIT_DENIED)
+
+
+def probe_systemd_inhibit(systemd_inhibit: str) -> tuple[bool, str]:
+    """Check whether logind/polkit lets this session take a sleep:idle block lock.
+
+    Over SSH (remote, non-seat session) polkit requires interactive auth for
+    org.freedesktop.login1.inhibit-block-sleep and systemd-inhibit exits 1,
+    which would otherwise kill the wrapped llama-server before it starts.
+    """
+    try:
+        res = subprocess.run(
+            [
+                systemd_inhibit,
+                "--what=sleep:idle",
+                "--who=llmctl",
+                "--why=llmctl permission probe",
+                "--mode=block",
+                "true",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout).strip() or f"exit code {res.returncode}"
+    return True, ""
+
+
+def wrap_with_sleep_inhibit(
+    cmd: list[str], *, enabled: bool = True, probe: bool = True
+) -> tuple[list[str], str]:
+    """Wrap command with systemd-inhibit (and kde-inhibit on KDE Plasma) to prevent system sleep.
+
+    When ``probe`` is set and logind refuses the lock (e.g. SSH session without a
+    polkit rule), systemd-inhibit is skipped and the mode is reported as
+    ``SLEEP_INHIBIT_DENIED`` instead of letting the launch fail.
+    """
     if not enabled:
         return list(cmd), "off"
 
     prefix: list[str] = []
     modes: list[str] = []
+    denied = False
 
     systemd_inhibit = shutil.which("systemd-inhibit")
     if systemd_inhibit:
-        prefix.extend([
-            systemd_inhibit,
-            "--what=sleep:idle",
-            "--who=llmctl",
-            "--why=llama-server is running",
-            "--mode=block",
-        ])
-        modes.append("systemd")
+        allowed = True
+        if probe:
+            allowed, _ = probe_systemd_inhibit(systemd_inhibit)
+        if allowed:
+            prefix.extend([
+                systemd_inhibit,
+                "--what=sleep:idle",
+                "--who=llmctl",
+                "--why=llama-server is running",
+                "--mode=block",
+            ])
+            modes.append("systemd")
+        else:
+            denied = True
 
     kde_inhibit = shutil.which("kde-inhibit")
     has_kde_session = bool(
@@ -105,7 +156,7 @@ def wrap_with_sleep_inhibit(cmd: list[str], *, enabled: bool = True) -> tuple[li
         modes.append("kde")
 
     if not modes:
-        return list(cmd), "off"
+        return list(cmd), SLEEP_INHIBIT_DENIED if denied else "off"
     return prefix + list(cmd), "+".join(modes)
 
 
@@ -398,7 +449,7 @@ def stop_server(*, disable_expose: bool = True, timeout: float = 10.0) -> tuple[
                 msgs.append(f"Processo PID {leaf_pid} terminato forzatamente (SIGKILL).")
             else:
                 msgs.append(f"llama-server (PID {leaf_pid}) arrestato.")
-            if state.sleep_inhibit and state.sleep_inhibit != "off":
+            if sleep_inhibit_active(state.sleep_inhibit):
                 msgs.append("Blocco sospensione PC rilasciato.")
         except ProcessLookupError:
             msgs.append("Il processo era già terminato.")

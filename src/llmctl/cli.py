@@ -17,7 +17,7 @@ import typer
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
-from rich.prompt import IntPrompt, Prompt
+from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.syntax import Syntax
 from rich.table import Table
 
@@ -45,6 +45,7 @@ from llmctl.presets import (
     write_presets_ini,
 )
 from llmctl.server import (
+    SLEEP_INHIBIT_DENIED,
     api_health,
     api_load_model,
     api_models,
@@ -53,6 +54,7 @@ from llmctl.server import (
     api_unload_all,
     api_unload_model,
     find_llama_server_pid,
+    sleep_inhibit_active,
     get_running_state,
     start_background,
     start_foreground,
@@ -122,8 +124,14 @@ def _print_connection_card(state: RuntimeState, ts: TailscaleStatus | None = Non
     if state.model_id:
         lines.append(f"[bold]Modello:[/bold]       [cyan]{state.model_id}[/cyan]")
     lines.append(f"[bold]Esposizione:[/bold]   [bold green]{state.expose}[/bold green]  (bind: {state.host}:{state.port})")
-    if state.sleep_inhibit and state.sleep_inhibit != "off":
+    if sleep_inhibit_active(state.sleep_inhibit):
         lines.append(f"[bold]Sospensione:[/bold]   [bold green]BLOCCATA[/bold green] ({state.sleep_inhibit} — ripristinata allo stop)")
+    elif state.sleep_inhibit == SLEEP_INHIBIT_DENIED:
+        lines.append(
+            "[bold]Sospensione:[/bold]   [yellow]Non inibita[/yellow] "
+            "[dim](polkit ha negato systemd-inhibit, tipico da SSH: serve una regola polkit per "
+            "org.freedesktop.login1.inhibit-block-sleep/-idle)[/dim]"
+        )
     else:
         lines.append("[bold]Sospensione:[/bold]   [yellow]Non inibita[/yellow]")
     lines.append(f"[bold]API Locale:[/bold]    {local_base}/v1")
@@ -170,6 +178,27 @@ def _print_connection_card(state: RuntimeState, ts: TailscaleStatus | None = Non
         )
         for cmd in firewalld_hint_for_tailscale(state.port):
             console.print(f"  [dim]{cmd}[/dim]")
+
+
+def _fallback_from_tailscale_serve() -> str:
+    """Tailnet without HTTPS certs: `tailscale serve` would hang waiting for admin approval.
+
+    Offer tailscale-bind (plain HTTP on the 100.x IP, still tailnet-only) instead.
+    Interactive sessions get a prompt; non-interactive ones switch automatically.
+    """
+    console.print(
+        "[bold yellow]HTTPS non è abilitato sul tailnet:[/bold yellow] `tailscale serve` non può pubblicare il server.\n"
+        "[dim]Per usare la modalità `tailscale` abilita MagicDNS + HTTPS Certificates su "
+        "https://login.tailscale.com/admin/dns[/dim]"
+    )
+    if sys.stdin.isatty() and not Confirm.ask(
+        "Usare [cyan]tailscale-bind[/cyan] (HTTP sull'IP 100.x, visibile solo nel tailnet)?",
+        default=True,
+    ):
+        console.print("[yellow]Il server verrà avviato solo in locale (127.0.0.1).[/yellow]")
+        return "local"
+    console.print("[cyan]Esposizione impostata su tailscale-bind.[/cyan]")
+    return "tailscale-bind"
 
 
 def _ensure_binary(path: Path, name: str) -> None:
@@ -474,6 +503,8 @@ def start(
 
     expose_mode = (expose or cfg.default_expose).lower()
     ts = get_tailscale_status()
+    if expose_mode == "tailscale" and ts.running and not ts.https_enabled:
+        expose_mode = _fallback_from_tailscale_serve()
     bind_host, host_err = resolve_bind_host(expose_mode, ts=ts)
     if host_err:
         console.print(f"[bold red]Errore rete:[/bold red] {host_err}")
