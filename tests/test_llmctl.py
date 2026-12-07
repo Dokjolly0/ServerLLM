@@ -322,6 +322,16 @@ def test_qwen4_moe_ple_ssd_streaming_and_moe_cache(tmp_path: Path) -> None:
     assert round(info.lazy_size_gib, 1) == 18.0
     assert round(info.vram_weights_gib, 1) == 18.0
 
+    # More free VRAM must never yield a smaller context for the same KV type (margin borrowing
+    # used to be all-or-nothing, so the context dropped right above the borrowing threshold).
+    last: dict[str, int] = {}
+    for used in range(6000, 0, -25):
+        swept = plan_model_runtime(info, _mock_rtx_4090(used_mib=used), kv_type="auto", cpu_threads=16)
+        if swept.fit == "hybrid":
+            continue
+        assert swept.ctx_size >= last.get(swept.kv_type, 0), (used, swept.kv_type, swept.ctx_size)
+        last[swept.kv_type] = swept.ctx_size
+
     gpu = _mock_rtx_4090(used_mib=2200)  # 22.3 GiB free
     plan_q4 = plan_model_runtime(info, gpu, kv_type="auto", cpu_threads=16)
     assert plan_q4.fit in ("full_vram", "tight_vram")

@@ -370,8 +370,13 @@ def plan_model_runtime(
     weights_mib = base_weights_mib + mtp_sidecar_mib
     if use_vision and mm_mib > 0:
         headroom_with_mm = budget_mib - (weights_mib + mm_mib) - compute_overhead_mib
-        kv_96k_q4 = int(round((98304 / 1024.0) * estimate_kv_mib_per_1k_tokens(model, "q4_0")))
-        if headroom_with_mm >= kv_96k_q4:
+        # Only move mmproj to VRAM when it costs nothing: the maximum auto context must still
+        # fit at the best KV type. A lower threshold (e.g. 96K q4_0) made slightly more free
+        # VRAM produce a *smaller* context, because mmproj took the KV headroom.
+        max_ctx_cap = min(model.context_length if model.context_length > 0 else 131072, 131072)
+        best_kv = "q8_0" if kv_type.lower() == "auto" else kv_type.lower()
+        kv_max_ctx = int(round((max_ctx_cap / 1024.0) * estimate_kv_mib_per_1k_tokens(model, best_kv)))
+        if headroom_with_mm >= kv_max_ctx:
             weights_mib += mm_mib
             notes.append(f"Vision (mmproj) in VRAM: {model.mmproj_path.name} (+{mm_mib / 1024:.2f} GiB).")
         else:
@@ -385,12 +390,25 @@ def plan_model_runtime(
     # For tight-fitting full-VRAM models (e.g. 19.1 GiB MoE on 24 GiB 4090 with KDE),
     # allow borrowing up to half the safety margin (leaving >= 512 MiB free) while using
     # ngl="auto" so llama-server's --fit on remains active as an OOM safety net.
+    #
+    # Borrow only what is needed to reach a target KV size, never leaving < 512 MiB free:
+    #   budget = max(base, min(base + borrow, weights + overhead + target_kv))
+    # This is monotonic in free VRAM (an all-or-nothing threshold made more free VRAM
+    # yield a *smaller* context right above the threshold).
     borrowed_margin = False
     borrow = max(0, safety_margin_mib - 512)
-    if remaining_for_kv < 256 and (budget_mib + borrow - weights_mib - compute_overhead_mib) >= 256:
-        budget_mib += borrow
-        remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
-        borrowed_margin = True
+    q4_per_1k = estimate_kv_mib_per_1k_tokens(model, "q4_0")
+    if model.is_moe and q4_per_1k <= 15.0:
+        target_ctx = min(98304, model_max_ctx)  # same floor used for low-KV MoE below
+    else:
+        target_ctx = min(8192, model_max_ctx)  # minimum useful full-VRAM context
+    target_kv_mib = int(round((target_ctx / 1024.0) * q4_per_1k))
+    if remaining_for_kv < target_kv_mib and borrow > 0:
+        borrowed_budget = min(budget_mib + borrow, weights_mib + compute_overhead_mib + target_kv_mib)
+        if borrowed_budget - weights_mib - compute_overhead_mib >= 256 and borrowed_budget > budget_mib:
+            budget_mib = borrowed_budget
+            remaining_for_kv = budget_mib - weights_mib - compute_overhead_mib
+            borrowed_margin = True
 
     # Resolve "auto" KV cache quantization: prefer q8_0 if >= 98304 fits, else upgrade ctx with q4_0
     effective_kv = kv_type.lower()
